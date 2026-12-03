@@ -2,6 +2,7 @@ package lib
 
 import (
 	"encoding/base64"
+	"slices"
 
 	"vitess.io/vitess/go/sqltypes"
 
@@ -75,6 +76,11 @@ type SerializedCursor struct {
 	// Old state without the field parses as false, and older connector versions
 	// ignore it.
 	SuspectedBinlogExpiration bool `json:"suspected_binlog_expiration,omitempty"`
+	// SchemaScan is how far the schema history scan of this cursor got (see
+	// SchemaScanProgress), so the next scan of the same cursor resumes there.
+	// It lives on the cursor because it only describes this cursor: a new one
+	// (the shard's read moved on, or a reset) starts without it.
+	SchemaScan *SchemaScanProgress `json:"schema_scan,omitempty"`
 }
 
 // SetBinlogExpirationError sets a binlog expiration error on the cursor
@@ -108,6 +114,31 @@ func stringPtr(s string) *string {
 
 type ShardStates struct {
 	Shards map[string]*SerializedCursor `json:"shards"`
+	// ShardColumnOrders is, per shard, every column of the source table (not
+	// only the columns selected in Fivetran) in table order, as that shard had
+	// it when its cursor was last read up to the current position. The next
+	// sync compares each shard's entry with that shard's live order
+	// (ColumnOrderChange) to catch a column added in the middle of the table,
+	// or columns reordered, after the shard's saved cursor. It is per shard
+	// because Online DDL cuts every shard over on its own: during a schema
+	// change the shards of a table can be at different column orders. A shard
+	// without an entry (state from a connector version before column orders,
+	// or a "Resync all data", which starts from empty state) skips the
+	// comparison and records the order; older versions ignore the field.
+	ShardColumnOrders map[string][]string `json:"shard_column_orders,omitempty"`
+}
+
+// SavedColumnOrder returns the column order saved for shard, or nil.
+func (s ShardStates) SavedColumnOrder(shard string) []string {
+	return s.ShardColumnOrders[shard]
+}
+
+// RecordShardColumnOrder saves order as shard's column order.
+func (s *ShardStates) RecordShardColumnOrder(shard string, order []string) {
+	if s.ShardColumnOrders == nil {
+		s.ShardColumnOrders = map[string][]string{}
+	}
+	s.ShardColumnOrders[shard] = slices.Clone(order)
 }
 
 type KeyspaceState struct {
