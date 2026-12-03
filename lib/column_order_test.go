@@ -46,13 +46,13 @@ func TestShardStatesColumnOrderIsBackwardCompatible(t *testing.T) {
 	old := `{"shards":{"-":{"cursor":"abc"}}}`
 	var ss ShardStates
 	assert.NoError(t, json.Unmarshal([]byte(old), &ss))
-	assert.Nil(t, ss.ColumnOrder)
+	assert.Nil(t, ss.ShardColumnOrders)
 	out, err := json.Marshal(ss)
 	assert.NoError(t, err)
 	assert.JSONEq(t, old, string(out))
 
-	ss.ColumnOrder = []string{"id", "a"}
+	ss.RecordShardColumnOrder("-", []string{"id", "a"})
 	out, err = json.Marshal(ss)
 	assert.NoError(t, err)
-	assert.JSONEq(t, `{"shards":{"-":{"cursor":"abc"}},"column_order":["id","a"]}`, string(out))
+	assert.JSONEq(t, `{"shards":{"-":{"cursor":"abc"}},"shard_column_orders":{"-":["id","a"]}}`, string(out))
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -103,6 +104,8 @@ func TestScanSchemaHistoryStream(t *testing.T) {
 				shResp(shVGTID("-", "MySQL56/a:1-13"), shRow(shDDLTime+10)),
 				shResp(shVGTID("-", "MySQL56/a:1-14"), shRow(shDDLTime+121)),
 				shResp(shVGTID("-", "MySQL56/a:1-15"), shVersion(shDDLTime+200)),
+				shResp(shVGTID("-", shStop)),
+				shResp(shVGTID("-", "MySQL56/a:1-21")),
 			},
 			now: longAfter, want: SchemaHistoryUntracked, wantDDL: shRename,
 		},
@@ -112,6 +115,8 @@ func TestScanSchemaHistoryStream(t *testing.T) {
 				shResp(shVGTID("-", "MySQL56/a:1-11"), shVersion(shDDLTime-100)),
 				shResp(shVGTID("-", "MySQL56/a:1-12"), shDDL(shDDLTime)),
 				shResp(shVGTID("-", "MySQL56/a:1-13"), shRow(shDDLTime+500)),
+				shResp(shVGTID("-", shStop)),
+				shResp(shVGTID("-", "MySQL56/a:1-21")),
 			},
 			now: longAfter, want: SchemaHistoryUntracked, wantDDL: shRename,
 		},
@@ -310,7 +315,7 @@ func TestScanSchemaHistoryStreamResumesAfterTimeout(t *testing.T) {
 			SchemaHistoryTracked,
 		},
 		"no version within grace": {
-			[]*vtgatepb.VStreamResponse{shResp(shRow(shDDLTime+600), shVGTID("-", "MySQL56/a:1-13"))},
+			[]*vtgatepb.VStreamResponse{shResp(shRow(shDDLTime+600), shVGTID("-", "MySQL56/a:1-13")), shResp(shVGTID("-", shStop)), shResp(shVGTID("-", "MySQL56/a:1-21"))},
 			SchemaHistoryUntracked,
 		},
 	} {
@@ -347,7 +352,7 @@ func TestScanSchemaHistoryResumeRequests(t *testing.T) {
 	}}
 	client := connectClient{vstreamClientFn: func(ctx context.Context, ps PlanetScaleSource) (vstreamClient, error) { return mock, nil }}
 	tc := &psdbconnect.TableCursor{Keyspace: shKeyspace, Shard: "-80", Position: shStart}
-	resume := &SchemaScanProgress{Position: "MySQL56/a:1-15", PendingDDLs: []int64{shDDLTime}, DDL: shRename}
+	resume := &SchemaScanProgress{Position: "MySQL56/a:1-15", PendingDDLs: []int64{shDDLTime}, DDL: shRename, DDLs: 1}
 	got, err := client.ScanSchemaHistory(context.Background(), &dbLogger{}, PlanetScaleSource{Database: shKeyspace}, "t", tc, resume)
 	assert.NoError(t, err)
 	assert.Equal(t, SchemaHistoryTracked, got.Verdict)
@@ -355,17 +360,33 @@ func TestScanSchemaHistoryResumeRequests(t *testing.T) {
 		assert.Equal(t, "MySQL56/a:1-15", requests[1].Vgtid.ShardGtids[0].Gtid)
 	}
 
+	// A saved untracked finding keeps its verdict, and the resumed scan
+	// goes on counting the table's DDL events up to the current position.
 	requests = nil
 	got, err = client.ScanSchemaHistory(context.Background(), &dbLogger{}, PlanetScaleSource{Database: shKeyspace}, "t", tc,
-		&SchemaScanProgress{Position: "MySQL56/a:1-15", Untracked: true, DDL: shRename})
+		&SchemaScanProgress{Position: "MySQL56/a:1-15", Untracked: true, DDL: shRename, DDLs: 1})
 	assert.NoError(t, err)
 	assert.Equal(t, SchemaHistoryUntracked, got.Verdict)
-	assert.Empty(t, requests)
+	assert.True(t, got.Complete)
+	assert.Equal(t, 1, got.DDLCount)
+	if assert.Len(t, requests, 2) {
+		assert.Equal(t, "MySQL56/a:1-15", requests[1].Vgtid.ShardGtids[0].Gtid)
+	}
+
+	// Nothing written since: the saved untracked finding is the verdict.
+	requests = nil
+	current = "MySQL56/a:1-15"
+	got, err = client.ScanSchemaHistory(context.Background(), &dbLogger{}, PlanetScaleSource{Database: shKeyspace}, "t", tc,
+		&SchemaScanProgress{Position: "MySQL56/a:1-15", Untracked: true, DDL: shRename, DDLs: 1})
+	assert.NoError(t, err)
+	assert.Equal(t, SchemaHistoryUntracked, got.Verdict)
+	assert.True(t, got.Complete)
+	assert.Len(t, requests, 1)
 
 	requests = nil
 	current = "MySQL56/a:1-15"
 	got, err = client.ScanSchemaHistory(context.Background(), &dbLogger{}, PlanetScaleSource{Database: shKeyspace}, "t", tc,
-		&SchemaScanProgress{Position: "MySQL56/a:1-15", Tracked: true})
+		&SchemaScanProgress{Position: "MySQL56/a:1-15", Tracked: true, DDLs: 1})
 	assert.NoError(t, err)
 	assert.Equal(t, SchemaHistoryTracked, got.Verdict)
 	assert.Len(t, requests, 1)
@@ -437,6 +458,8 @@ func TestScanSchemaHistoryStreamUndatedDDL(t *testing.T) {
 				shResp(shVGTID("-", "MySQL56/a:1-11"), shRow(shDDLTime)),
 				shResp(shVGTID("-", "MySQL56/a:1-12"), shDDL(0)),
 				shResp(shVGTID("-", "MySQL56/a:1-13"), shRow(shDDLTime+500)),
+				shResp(shVGTID("-", shStop)),
+				shResp(shVGTID("-", "MySQL56/a:1-21")),
 			},
 			now:  time.Unix(shDDLTime, 0).Add(time.Hour),
 			want: SchemaHistoryUntracked,
@@ -513,7 +536,7 @@ func TestScanSchemaHistoryStreamStopsPastStopPosition(t *testing.T) {
 }
 
 // Round 4 item 3: the scan counts the table's DDL events, also across a
-// resumed scan; progress saved without a count makes it unknown (-1).
+// resumed scan.
 func TestScanSchemaHistoryCountsDDLs(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -531,10 +554,138 @@ func TestScanSchemaHistoryCountsDDLs(t *testing.T) {
 	assert.Equal(t, 2, got.DDLCount)
 	assert.Equal(t, 2, got.Progress.DDLs)
 
-	assert.Equal(t, 1, resumedDDLCount(&SchemaScanProgress{Tracked: true, DDLs: 1}))
-	assert.Equal(t, -1, resumedDDLCount(&SchemaScanProgress{Tracked: true}), "older progress without a count")
-	assert.Equal(t, 0, resumedDDLCount(&SchemaScanProgress{Position: "MySQL56/a:1-12"}))
-	h, err := resumedVerdict(&SchemaScanProgress{Position: "x", Tracked: true}, time.Minute, time.Now)
+	h, err := resumedVerdict(&SchemaScanProgress{Position: "x", Tracked: true, DDLs: 1}, time.Minute, time.Now)
 	assert.NoError(t, err)
-	assert.Equal(t, -1, h.DDLCount)
+	assert.Equal(t, 1, h.DDLCount)
+
+	// A resumed count adds up with what the stream sees next.
+	resumed := []*vtgatepb.VStreamResponse{
+		shResp(shVGTID("-", "MySQL56/a:1-13"), shDDL(shDDLTime)),
+		shResp(shVGTID("-", "MySQL56/a:1-14"), shVersion(shDDLTime)),
+		shResp(shVGTID("-", shStop)),
+		shResp(shVGTID("-", "MySQL56/a:1-21")),
+	}
+	got, err = scanSchemaHistoryStream(ctx, shRecv(ctx, resumed...), shKeyspace, "-", shStop, shTimings(time.Unix(shDDLTime, 0)),
+		&SchemaScanProgress{Position: "MySQL56/a:1-12", Tracked: true, DDL: shRename, DDLs: 1, LastTimestamp: shDDLTime})
+	assert.NoError(t, err)
+	assert.Equal(t, 2, got.DDLCount)
+}
+
+// Review comment (untracked drop): without the tracker, vttablet fails on a
+// row event written before a DROP COLUMN before the scan reaches the DDL.
+// That is the untracked case (the enable-tracking Task), not a scan error;
+// other stream errors stay errors.
+func TestScanSchemaHistoryEventBeyondSchemaIsUntracked(t *testing.T) {
+	beyond := errors.New("rpc error: code = Unknown desc = vttablet: rpc error: code = Unknown desc = stream (at source tablet) error @ MySQL56/a:1-11: " +
+		"cannot determine table columns for t: event has [INT64 VARCHAR VARCHAR], schema has [name:\"id\" type:INT64 name:\"a\" type:VARCHAR]")
+	for name, tc := range map[string]struct {
+		err         error
+		wantVerdict SchemaHistoryVerdict
+		wantErr     bool
+	}{
+		"event beyond schema": {beyond, SchemaHistoryUntracked, false},
+		"other error":         {errors.New("rpc error: code = Unavailable desc = connection reset"), 0, true},
+		"positional fields only (connector's own error)": {
+			errors.New("cannot determine table columns for t: event has positional column names only (@1)"), 0, true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			responses := []*vtgatepb.VStreamResponse{shResp(shVGTID("-", "MySQL56/a:1-11"))}
+			i := 0
+			recv := func() (*vtgatepb.VStreamResponse, error) {
+				if i < len(responses) {
+					i++
+					return responses[i-1], nil
+				}
+				return nil, tc.err
+			}
+			got, err := scanSchemaHistoryStream(ctx, recv, shKeyspace, "-", shStop, shTimings(time.Unix(shDDLTime, 0)), nil)
+			if tc.wantErr {
+				assert.ErrorIs(t, err, tc.err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tc.wantVerdict, got.Verdict)
+			if assert.NotNil(t, got.Progress) {
+				assert.True(t, got.Progress.Untracked, "a resumed scan of the same cursor reports it at once")
+			}
+		})
+	}
+}
+
+// Review follow-up: an untracked finding does not end the scan; it keeps
+// counting the table's DDL events up to stop, so the caller can tell a single
+// schema change from an add, revert and add (three DDLs) with the same net
+// change. A scan that does not get to stop after the finding is untracked but
+// not complete, and its progress keeps the count for the next scan.
+func TestScanSchemaHistoryKeepsCountingAfterUntracked(t *testing.T) {
+	addRevertAdd := []*vtgatepb.VStreamResponse{
+		shResp(shVGTID("-", "MySQL56/a:1-11"), shDDL(shDDLTime)),
+		shResp(shVGTID("-", "MySQL56/a:1-12"), shRow(shDDLTime+300)),
+		shResp(shVGTID("-", "MySQL56/a:1-13"), shDDL(shDDLTime+400)),
+		shResp(shVGTID("-", "MySQL56/a:1-14"), shDDL(shDDLTime+500)),
+	}
+	t.Run("add, revert, add: untracked, complete, three DDLs", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		stream := append(slices.Clone(addRevertAdd), shResp(shVGTID("-", shStop)), shResp(shVGTID("-", "MySQL56/a:1-21")))
+		got, err := scanSchemaHistoryStream(ctx, shRecv(ctx, stream...), shKeyspace, "-", shStop, shTimings(time.Unix(shDDLTime, 0).Add(time.Hour)), nil)
+		assert.NoError(t, err)
+		assert.Equal(t, SchemaHistoryUntracked, got.Verdict)
+		assert.True(t, got.Complete)
+		assert.Equal(t, 3, got.DDLCount)
+	})
+	t.Run("single untracked append: complete, one DDL", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		stream := append(slices.Clone(addRevertAdd[:2]), shResp(shVGTID("-", shStop)), shResp(shVGTID("-", "MySQL56/a:1-21")))
+		got, err := scanSchemaHistoryStream(ctx, shRecv(ctx, stream...), shKeyspace, "-", shStop, shTimings(time.Unix(shDDLTime, 0).Add(time.Hour)), nil)
+		assert.NoError(t, err)
+		assert.Equal(t, SchemaHistoryUntracked, got.Verdict)
+		assert.True(t, got.Complete)
+		assert.Equal(t, 1, got.DDLCount)
+	})
+	t.Run("timeout after the finding: untracked, not complete; the count carries over", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		got, err := scanSchemaHistoryStream(ctx, shRecv(ctx, addRevertAdd[:2]...), shKeyspace, "-", shStop, shTimings(time.Unix(shDDLTime, 0).Add(time.Hour)), nil)
+		assert.NoError(t, err)
+		assert.Equal(t, SchemaHistoryUntracked, got.Verdict)
+		assert.False(t, got.Complete)
+		assert.Equal(t, 1, got.DDLCount)
+		if !assert.NotNil(t, got.Progress) {
+			return
+		}
+		assert.True(t, got.Progress.Untracked)
+		assert.Equal(t, 1, got.Progress.DDLs)
+
+		// The next scan resumes there and counts the rest.
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel2()
+		rest := append(slices.Clone(addRevertAdd[2:]), shResp(shVGTID("-", shStop)), shResp(shVGTID("-", "MySQL56/a:1-21")))
+		resumed, err := scanSchemaHistoryStream(ctx2, shRecv(ctx2, rest...), shKeyspace, "-", shStop, shTimings(time.Unix(shDDLTime, 0).Add(time.Hour)), got.Progress)
+		assert.NoError(t, err)
+		assert.Equal(t, SchemaHistoryUntracked, resumed.Verdict)
+		assert.True(t, resumed.Complete)
+		assert.Equal(t, 3, resumed.DDLCount)
+		assert.Equal(t, 3, resumed.Progress.DDLs)
+	})
+	t.Run("event beyond the schema: untracked, not complete", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		i := 0
+		recv := func() (*vtgatepb.VStreamResponse, error) {
+			if i == 0 {
+				i++
+				return shResp(shVGTID("-", "MySQL56/a:1-11")), nil
+			}
+			return nil, errors.New("cannot determine table columns for t: event has [INT64 VARCHAR], schema has [name:\"id\" type:INT64]")
+		}
+		got, err := scanSchemaHistoryStream(ctx, recv, shKeyspace, "-", shStop, shTimings(time.Unix(shDDLTime, 0)), nil)
+		assert.NoError(t, err)
+		assert.Equal(t, SchemaHistoryUntracked, got.Verdict)
+		assert.False(t, got.Complete)
+	})
 }

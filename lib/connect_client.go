@@ -143,9 +143,17 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 	const timeoutMultiplier = 2.8
 	backoffDuration := 10 * time.Second
 
-	existingColumns, err := p.filterExistingColumns(ctx, ps, tableName, columns)
-	if err != nil {
-		logger.Info(fmt.Sprintf("%sCouldn't fetch existing columns, falling back to requested columns: %s", preamble, err.Error()))
+	// The shard's own column order, when the sync handler checked it (see
+	// ShardColumnOrder); otherwise vtgate's information_schema, as before.
+	var existingColumns []string
+	if order, ok := shardColumnOrderFor(ctx, currentPosition.Shard); ok {
+		existingColumns = filterColumnsByOrder(columns, order)
+		logger.Info(preamble + "filtering the selected columns against the shard's own column order")
+	} else {
+		existingColumns, err = p.filterExistingColumns(ctx, ps, tableName, columns)
+		if err != nil {
+			logger.Info(fmt.Sprintf("%sCouldn't fetch existing columns, falling back to requested columns: %s", preamble, err.Error()))
+		}
 	}
 
 	logger.Info(fmt.Sprintf("%sFiltering with columns %s", preamble, strings.Join(existingColumns, ",")))

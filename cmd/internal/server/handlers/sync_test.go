@@ -1013,14 +1013,18 @@ func columnOrderSelection(tables ...string) *fivetransdk.Selection_WithSchema {
 }
 
 // streamWithProgress returns the state of one table with a saved cursor on
-// every given shard and the given saved column order.
+// every given shard and the given column order saved for each of them (none
+// if order is nil).
 func streamWithProgress(t *testing.T, order []string, positions map[string]string) lib.ShardStates {
 	t.Helper()
-	ss := lib.ShardStates{Shards: map[string]*lib.SerializedCursor{}, ColumnOrder: order}
+	ss := lib.ShardStates{Shards: map[string]*lib.SerializedCursor{}}
 	for shard, pos := range positions {
 		sc, err := lib.TableCursorToSerializedCursor(&psdbconnect.TableCursor{Keyspace: "SalesDB", Shard: shard, Position: pos})
 		assert.NoError(t, err)
 		ss.Shards[shard] = sc
+		if order != nil {
+			ss.RecordShardColumnOrder(shard, order)
+		}
 	}
 	return ss
 }
@@ -1083,7 +1087,7 @@ func TestColumnAddedMidTableRaisesOneTaskAndOtherTableSyncs(t *testing.T) {
 		assert.Equal(t, "MySQL56/b_bystander:1-20", lastPosition(t, tl.states, "SalesDB:b_bystander", "-"))
 		assert.Equal(t, "MySQL56/old:1-10", lastPosition(t, tl.states, "SalesDB:a_add_after", "-"), "the changed table's cursor is kept")
 		last := tl.states[len(tl.states)-1]
-		assert.Equal(t, saved, last.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].ColumnOrder, "the saved order is kept until a re-sync")
+		assert.Equal(t, saved, last.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].SavedColumnOrder("-"), "the saved order is kept until a re-sync")
 		if assert.Len(t, tl.severes, 1) {
 			assert.Equal(t, "skipping table SalesDB:a_add_after for the rest of this sync: column order of table a_add_after changed since the last sync "+
 				"(new column newcol was added before existing column b), so binlog events from before the change would be decoded into the wrong columns; "+
@@ -1108,7 +1112,7 @@ func TestColumnAddedMidTableRaisesOneTaskAndOtherTableSyncs(t *testing.T) {
 	assert.Equal(t, []string{"a_add_after/-", "b_bystander/-"}, readTables)
 	stateJSON, err := json.Marshal(tl.states[len(tl.states)-1])
 	assert.NoError(t, err)
-	assert.Contains(t, string(stateJSON), `"column_order":["id","a","newcol","b","c"]`)
+	assert.Contains(t, string(stateJSON), `"shard_column_orders":{"-":["id","a","newcol","b","c"]}`)
 
 	// The next incremental sync compares against the refreshed order.
 	tl = newLogger()
@@ -1159,7 +1163,7 @@ func TestColumnOrderCheck(t *testing.T) {
 			}
 			assert.Equal(t, !tc.progress, tl.truncateCalled)
 			if assert.NotEmpty(t, tl.states) {
-				assert.Equal(t, tc.wantOrder, tl.states[len(tl.states)-1].Keyspaces["SalesDB"].Streams["SalesDB:t"].ColumnOrder)
+				assert.Equal(t, tc.wantOrder, tl.states[len(tl.states)-1].Keyspaces["SalesDB"].Streams["SalesDB:t"].SavedColumnOrder("-"))
 			}
 		})
 	}
@@ -1207,7 +1211,7 @@ func TestColumnOrderCheckSkippedWithoutSourceSchema(t *testing.T) {
 		db := lib.NewTestConnectClient(recordingReadFn(&readTables))
 		assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, logger, state, columnOrderSelection("t")))
 		assert.Equal(t, []string{"t/-"}, readTables)
-		assert.Equal(t, saved, state.Keyspaces["SalesDB"].Streams["SalesDB:t"].ColumnOrder)
+		assert.Equal(t, saved, state.Keyspaces["SalesDB"].Streams["SalesDB:t"].SavedColumnOrder("-"))
 	}
 }
 
@@ -1250,7 +1254,7 @@ const columnOrderTrackerTaskForAddAfter = `Re-sync required: a schema change on 
 	`(a column added, dropped, renamed or moved), and the keyspace does not track ` +
 	`schema versions, so changes made before the schema change cannot be read with the right column names. ` +
 	`To fix this, enable the VTTablet parameter track_schema_versions for keyspace "SalesDB" in PlanetScale (with schema-version-max-age-seconds ` +
-	`set to 0 or at least as long as the binary log retention), then go to the connection's Settings tab in Fivetran and click "Resync all data".`
+	`set to 0, so that no schema version is ever purged), then go to the connection's Settings tab in Fivetran and click "Resync all data".`
 
 // scanByShard answers ScanSchemaHistory per shard and records the cursors it
 // was asked about.
@@ -1285,7 +1289,10 @@ var (
 	historianLive  = []string{"id", "a", "newcol", "b", "c"}
 	trackedDDL     = lib.SchemaHistory{Verdict: lib.SchemaHistoryTracked, DDL: "RENAME TABLE ..."}
 	untrackedDDL   = lib.SchemaHistory{Verdict: lib.SchemaHistoryUntracked, DDL: "RENAME TABLE `a_add_after` TO ..."}
-	noDDL          = lib.SchemaHistory{Verdict: lib.SchemaHistoryNoDDL}
+	// untrackedOneDDL: the scan read up to the current position and saw a
+	// single untracked DDL on the table.
+	untrackedOneDDL = lib.SchemaHistory{Verdict: lib.SchemaHistoryUntracked, DDL: "RENAME TABLE `a_add_after` TO ...", DDLCount: 1, Complete: true}
+	noDDL           = lib.SchemaHistory{Verdict: lib.SchemaHistoryNoDDL}
 )
 
 // Historian on: the column order changed, but the binlog has the schema change
@@ -1305,7 +1312,7 @@ func TestColumnOrderChangeWithSchemaVersionSyncs(t *testing.T) {
 			assert.Empty(t, tl.severes)
 			assert.Equal(t, []string{"a_add_after/-@MySQL56/old:1-10"}, scanned)
 			assert.Equal(t, []string{"a_add_after/-", "b_bystander/-"}, readTables)
-			assert.Equal(t, historianLive, tl.states[len(tl.states)-1].Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].ColumnOrder)
+			assert.Equal(t, historianLive, tl.states[len(tl.states)-1].Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].SavedColumnOrder("-"))
 			assert.Contains(t, tl.infos, "table SalesDB:a_add_after shard -: "+verdict.Verdict.String())
 
 			scanned, readTables = nil, nil
@@ -1337,7 +1344,7 @@ func TestColumnOrderChangeWithoutSchemaVersionRaisesTrackerTask(t *testing.T) {
 		}
 		assert.Equal(t, "MySQL56/b_bystander:1-20", lastPosition(t, tl.states, "SalesDB:b_bystander", "-"))
 		assert.Equal(t, "MySQL56/old:1-10", lastPosition(t, tl.states, "SalesDB:a_add_after", "-"))
-		assert.Equal(t, historianSaved, tl.states[len(tl.states)-1].Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].ColumnOrder)
+		assert.Equal(t, historianSaved, tl.states[len(tl.states)-1].Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].SavedColumnOrder("-"))
 		if assert.Len(t, tl.severes, 1) {
 			assert.Contains(t, tl.severes[0], "skipping table SalesDB:a_add_after for the rest of this sync: column order of table a_add_after changed")
 			assert.Contains(t, tl.severes[0], "shard - has the schema change \"RENAME TABLE `a_add_after` TO ...\" with no schema version after it (track_schema_versions is off)")
@@ -1426,7 +1433,7 @@ func TestColumnOrderChangeSchemaHistoryInconclusiveIsPlainError(t *testing.T) {
 	}
 	assert.Empty(t, tl.tasks)
 	assert.Equal(t, []string{"b_bystander/-"}, readTables)
-	assert.Equal(t, historianSaved, tl.states[len(tl.states)-1].Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].ColumnOrder)
+	assert.Equal(t, historianSaved, tl.states[len(tl.states)-1].Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].SavedColumnOrder("-"))
 }
 
 func TestColumnOrderTrackerTaskText(t *testing.T) {
@@ -1457,9 +1464,9 @@ func TestColumnOrderSavedOnlyAfterReadCompletes(t *testing.T) {
 	var scanned []string
 	db.(*lib.TestConnectClient).ScanSchemaHistoryFn = scanByShard(map[string]lib.SchemaHistory{"-": noDDL}, nil, &scanned)
 	assert.Error(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("t")))
-	assert.Equal(t, saved, state.Keyspaces["SalesDB"].Streams["SalesDB:t"].ColumnOrder)
+	assert.Equal(t, saved, state.Keyspaces["SalesDB"].Streams["SalesDB:t"].SavedColumnOrder("-"))
 	if assert.NotEmpty(t, tl.states) {
-		assert.Equal(t, saved, tl.states[len(tl.states)-1].Keyspaces["SalesDB"].Streams["SalesDB:t"].ColumnOrder)
+		assert.Equal(t, saved, tl.states[len(tl.states)-1].Keyspaces["SalesDB"].Streams["SalesDB:t"].SavedColumnOrder("-"))
 	}
 }
 
@@ -1488,7 +1495,7 @@ func TestColumnOrderChangeWithPurgedBinlogsLetsReadResetTheCursor(t *testing.T) 
 	// Round 3 item 4: every shard of the table is copied again, so the
 	// table is truncated first (rows deleted at the source meanwhile go).
 	assert.True(t, tl.truncateCalled)
-	assert.Equal(t, historianLive, tl.states[len(tl.states)-1].Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].ColumnOrder)
+	assert.Equal(t, historianLive, tl.states[len(tl.states)-1].Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].SavedColumnOrder("-"))
 }
 
 // Review finding 4: a scan error that raises a Task names the shard that
@@ -1548,7 +1555,7 @@ func TestColumnOrderNotSavedWhenReadStopsEarly(t *testing.T) {
 	db.(*lib.TestConnectClient).ScanSchemaHistoryFn = scanByShard(map[string]lib.SchemaHistory{"-": trackedDDL}, nil, &scanned)
 	assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("t")))
 	assert.Equal(t, "MySQL56/old:1-15", lastPosition(t, tl.states, "SalesDB:t", "-"))
-	assert.Equal(t, saved, tl.states[len(tl.states)-1].Keyspaces["SalesDB"].Streams["SalesDB:t"].ColumnOrder)
+	assert.Equal(t, saved, tl.states[len(tl.states)-1].Keyspaces["SalesDB"].Streams["SalesDB:t"].SavedColumnOrder("-"))
 }
 
 // Review finding 4: vtgate finding no tablet for the saved position during
@@ -1765,7 +1772,7 @@ func TestColumnOrderReadAgainWhenTheSyncGetsToTheTable(t *testing.T) {
 			assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
 			assert.Equal(t, []string{"a_add_after/-@MySQL56/old:1-10"}, scanned)
 			assert.Equal(t, tc.wantRead, slices.Contains(readTables, "a_add_after/-"))
-			assert.Equal(t, tc.wantSaved, state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].ColumnOrder)
+			assert.Equal(t, tc.wantSaved, state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].SavedColumnOrder("-"))
 			if !tc.wantRead {
 				assert.Len(t, tl.tasks, 1)
 			}
@@ -1786,7 +1793,7 @@ func TestColumnOrderFallsBackToSourceSchemaWhenFreshReadFails(t *testing.T) {
 	}
 	assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
 	assert.Equal(t, []string{"a_add_after/-", "b_bystander/-"}, readTables)
-	assert.Equal(t, historianSaved, state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].ColumnOrder)
+	assert.Equal(t, historianSaved, state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].SavedColumnOrder("-"))
 	assert.Contains(t, strings.Join(tl.infos, "\n"), "could not read the live column order")
 }
 
@@ -1818,17 +1825,15 @@ func shardedHistorianClient(readTables, scanned *[]string, verdicts map[string]l
 	return db
 }
 
-func savedShardOrders(state *lib.SyncState) (map[string][]string, []string) {
-	ss := state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"]
-	return ss.ShardColumnOrders, ss.ColumnOrder
+func savedShardOrders(state *lib.SyncState) map[string][]string {
+	return state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].ShardColumnOrders
 }
 
 // Review item 2 (per-shard column order): Online DDL cuts the shards over
 // independently. Shard -80 cut over (column added in the middle, tracked),
 // 80- not yet: only -80 is scanned, both shards are read, and each keeps its
 // own order. When 80- cuts over later, its own saved order catches it: an
-// untracked cut-over raises the tracker Task, a tracked one syncs and the
-// table-level order follows once both shards agree.
+// untracked cut-over raises the tracker Task, a tracked one syncs.
 func TestShardsCuttingOverAtDifferentTimes(t *testing.T) {
 	for name, tc := range map[string]struct {
 		lastShard lib.SchemaHistory
@@ -1850,9 +1855,8 @@ func TestShardsCuttingOverAtDifferentTimes(t *testing.T) {
 			assert.Equal(t, []string{"a_add_after/-80@MySQL56/s1:1-10"}, scanned, "only the shard that cut over is scanned")
 			slices.Sort(readTables)
 			assert.Equal(t, []string{"a_add_after/-80", "a_add_after/80-", "b_bystander/-"}, readTables)
-			perShard, tableLevel := savedShardOrders(state)
+			perShard := savedShardOrders(state)
 			assert.Equal(t, map[string][]string{"-80": historianLive, "80-": historianSaved}, perShard)
-			assert.Equal(t, historianSaved, tableLevel, "the shards disagree: the table-level order stays behind")
 
 			// 80- cuts over.
 			readTables, scanned = nil, nil
@@ -1861,41 +1865,39 @@ func TestShardsCuttingOverAtDifferentTimes(t *testing.T) {
 			tl = historianTestLogger(historianLive)
 			assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
 			assert.Equal(t, []string{"a_add_after/80-@MySQL56/a_add_after:1-20"}, scanned, "-80's saved order matches its live order")
-			perShard, tableLevel = savedShardOrders(state)
+			perShard = savedShardOrders(state)
 			if tc.wantTask {
 				assert.Equal(t, []string{"b_bystander/-"}, readTables)
 				if assert.Len(t, tl.tasks, 1) {
 					assert.Equal(t, columnOrderTrackerTaskForAddAfter, tl.tasks[0])
 				}
 				assert.Equal(t, map[string][]string{"-80": historianLive, "80-": historianSaved}, perShard)
-				assert.Equal(t, historianSaved, tableLevel)
 				return
 			}
 			assert.Empty(t, tl.tasks)
 			slices.Sort(readTables)
 			assert.Equal(t, []string{"a_add_after/-80", "a_add_after/80-", "b_bystander/-"}, readTables)
 			assert.Equal(t, map[string][]string{"-80": historianLive, "80-": historianLive}, perShard)
-			assert.Equal(t, historianLive, tableLevel)
 		})
 	}
 }
 
-// Old state (table-level order only) is compared shard by shard with that
-// order; the sync then saves every shard's own entry.
-func TestOldStateTableLevelOrderFallback(t *testing.T) {
+// State without per-shard orders (from a connector version before column
+// orders; a table-level column_order written by earlier builds of this change
+// is ignored) is not compared: no scan, no Task, and the sync saves every
+// shard's own entry, so the next sync compares shard by shard.
+func TestStateWithoutShardOrdersRecordsThem(t *testing.T) {
 	psc := &lib.PlanetScaleSource{}
-	state := historianTestState(t, historianSaved, map[string]string{"-80": "MySQL56/s1:1-10", "80-": "MySQL56/s2:1-10"})
+	state := historianTestState(t, nil, map[string]string{"-80": "MySQL56/s1:1-10", "80-": "MySQL56/s2:1-10"})
 	var readTables, scanned []string
-	db := shardedHistorianClient(&readTables, &scanned, nil, historianSaved,
-		map[string][]string{"a_add_after/-80": historianSaved, "a_add_after/80-": historianSaved})
-	tl := historianTestLogger(historianSaved)
+	db := shardedHistorianClient(&readTables, &scanned, nil, historianLive,
+		map[string][]string{"a_add_after/-80": historianLive, "a_add_after/80-": historianSaved})
+	tl := historianTestLogger(historianLive)
 	assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
 	assert.Empty(t, tl.tasks)
 	assert.Empty(t, scanned)
 	assert.Len(t, readTables, 3)
-	perShard, tableLevel := savedShardOrders(state)
-	assert.Equal(t, map[string][]string{"-80": historianSaved, "80-": historianSaved}, perShard)
-	assert.Equal(t, historianSaved, tableLevel)
+	assert.Equal(t, map[string][]string{"-80": historianLive, "80-": historianSaved}, savedShardOrders(state))
 }
 
 // A shard whose live order cannot be read (shard target not usable) is never
@@ -1925,7 +1927,7 @@ func TestUnknownShardColumnOrderIsCheckedNotPassed(t *testing.T) {
 			assert.Empty(t, tl.tasks)
 			assert.Equal(t, []string{"a_add_after/80-@MySQL56/s2:1-10"}, scanned)
 			assert.Len(t, readTables, 3)
-			perShardSaved, _ := savedShardOrders(state)
+			perShardSaved := savedShardOrders(state)
 			assert.Equal(t, tc.wantSaved, perShardSaved["80-"], "an unknown live order is never saved")
 
 			// No schema history scan available: never a pass.
@@ -1949,7 +1951,7 @@ func TestUnknownShardColumnOrderIsCheckedNotPassed(t *testing.T) {
 }
 
 // Unsharded keyspace (shard "-"): vtgate's order is the shard's, as before;
-// no shard-targeted query, one entry, and the table-level order follows it.
+// no shard-targeted query, one entry.
 func TestUnshardedColumnOrderSingleEntry(t *testing.T) {
 	psc := &lib.PlanetScaleSource{}
 	state := historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
@@ -1963,20 +1965,19 @@ func TestUnshardedColumnOrderSingleEntry(t *testing.T) {
 	assert.Equal(t, []string{"a_add_after/-@MySQL56/old:1-10"}, scanned)
 	assert.Empty(t, shardCalls)
 	assert.Equal(t, []string{"a_add_after/-", "b_bystander/-"}, readTables)
-	perShard, tableLevel := savedShardOrders(state)
-	assert.Equal(t, map[string][]string{"-": appended}, perShard)
-	assert.Equal(t, appended, tableLevel)
+	assert.Equal(t, map[string][]string{"-": appended}, savedShardOrders(state))
 }
 
 // Any column change without the schema tracker raises the enable-tracking
-// Task, a column added at the end and a rename included (vttablet decodes the
-// older events by position against the current schema); with the tracker
-// the table syncs and the new order is saved.
+// Task, a selected column added at the end and a rename included (vttablet
+// decodes the older events by position against the current schema); with the
+// tracker the table syncs and the new order is saved. (An unselected column
+// added at the end: TestUntrackedUnselectedColumnAddedAtTheEndSyncs.)
 func TestAnyColumnChangeNeedsTheSchemaTracker(t *testing.T) {
 	for name, live := range map[string][]string{
-		"added at end":     {"id", "a", "b", "c", "d"},
-		"renamed in place": {"id", "a", "b2", "c"},
-		"dropped":          {"id", "a", "c"},
+		"selected column added at end": {"id", "a", "b", "c", "d"},
+		"renamed in place":             {"id", "a", "b2", "c"},
+		"dropped":                      {"id", "a", "c"},
 	} {
 		for _, tracked := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/tracked=%v", name, tracked), func(t *testing.T) {
@@ -1990,9 +1991,11 @@ func TestAnyColumnChangeNeedsTheSchemaTracker(t *testing.T) {
 					verdict = trackedDDL
 				}
 				db.(*lib.TestConnectClient).ScanSchemaHistoryFn = scanByShard(map[string]lib.SchemaHistory{"-": verdict}, nil, &scanned)
-				assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
+				selection := columnOrderSelection("a_add_after", "b_bystander")
+				selection.WithSchema.Schemas[0].Tables[0].Columns["d"] = true
+				assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, selection))
 				assert.Equal(t, []string{"a_add_after/-@MySQL56/old:1-10"}, scanned)
-				order := state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].ColumnOrder
+				order := state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].SavedColumnOrder("-")
 				if !tracked {
 					assert.Equal(t, []string{"b_bystander/-"}, readTables)
 					if assert.Len(t, tl.tasks, 1) {
@@ -2006,6 +2009,97 @@ func TestAnyColumnChangeNeedsTheSchemaTracker(t *testing.T) {
 				assert.Equal(t, live, order)
 			})
 		}
+	}
+}
+
+// Review comment (untracked add at the end): without the schema tracker, a
+// column added at the end that is not selected in Fivetran syncs as before
+// column orders were checked (vttablet cuts the current schema down to each
+// older event's columns, and the filter does not ask for the new column), and
+// the new order is saved. A selected one, a column added in the middle, or an
+// unselected append together with a drop still raise the Task.
+func TestUntrackedUnselectedColumnAddedAtTheEndSyncs(t *testing.T) {
+	appended := []string{"id", "a", "b", "c", "d", "E"}
+	addRevertAdd := untrackedOneDDL
+	addRevertAdd.DDLCount = 3
+	incomplete := untrackedOneDDL
+	incomplete.Complete = false
+	for name, tc := range map[string]struct {
+		live     []string
+		selected []string
+		verdict  lib.SchemaHistory
+		wantTask bool
+	}{
+		"unselected at end":               {appended, nil, untrackedOneDDL, false},
+		"one of two appended is selected": {appended, []string{"e"}, untrackedOneDDL, true},
+		"unselected in the middle":        {historianLive, nil, untrackedOneDDL, true},
+		"unselected at end with a drop":   {[]string{"id", "a", "b", "d"}, nil, untrackedOneDDL, true},
+		// Saved (id,a,b,c): a column added after a, dropped again, then d and
+		// E added at the end. Events between the first two DDLs have another
+		// layout, so the net append is not enough.
+		"add, revert, add (three DDLs)":           {appended, nil, addRevertAdd, true},
+		"scan did not reach the current position": {appended, nil, incomplete, true},
+		"DDL count unknown (zero)":                {appended, nil, untrackedDDL, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			psc := &lib.PlanetScaleSource{}
+			state := historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
+			tl := historianTestLogger(tc.live)
+			var readTables, scanned []string
+			db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+			db.(*lib.TestConnectClient).ScanSchemaHistoryFn = scanByShard(map[string]lib.SchemaHistory{"-": tc.verdict}, nil, &scanned)
+			selection := columnOrderSelection("a_add_after", "b_bystander")
+			for _, c := range tc.selected {
+				selection.WithSchema.Schemas[0].Tables[0].Columns[c] = true
+			}
+			assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, selection))
+			assert.Equal(t, []string{"a_add_after/-@MySQL56/old:1-10"}, scanned)
+			order := state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].SavedColumnOrder("-")
+			if tc.wantTask {
+				assert.Equal(t, []string{"b_bystander/-"}, readTables)
+				if assert.Len(t, tl.tasks, 1) {
+					assert.Equal(t, columnOrderTrackerTaskForAddAfter, tl.tasks[0])
+				}
+				assert.Equal(t, historianSaved, order)
+				return
+			}
+			assert.Empty(t, tl.tasks)
+			assert.Equal(t, []string{"a_add_after/-", "b_bystander/-"}, readTables)
+			assert.Equal(t, tc.live, order)
+		})
+	}
+}
+
+// The same per shard: a sharded table where one shard got an unselected column
+// at the end without the tracker syncs on every shard, while an untracked
+// change in the middle on another shard still raises the Task.
+func TestUntrackedUnselectedAppendIsJudgedPerShard(t *testing.T) {
+	appended := append(slices.Clone(historianSaved), "d")
+	for name, tc := range map[string]struct {
+		other    []string
+		wantTask bool
+	}{
+		"other shard unchanged":           {historianSaved, false},
+		"other shard added in the middle": {historianLive, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			psc := &lib.PlanetScaleSource{}
+			state := historianTestState(t, historianSaved, map[string]string{"-80": "MySQL56/s1:1-10", "80-": "MySQL56/s2:1-10"})
+			var readTables, scanned []string
+			db := shardedHistorianClient(&readTables, &scanned, map[string]lib.SchemaHistory{"-80": untrackedOneDDL, "80-": untrackedOneDDL}, appended,
+				map[string][]string{"a_add_after/-80": appended, "a_add_after/80-": tc.other})
+			tl := historianTestLogger(appended)
+			assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
+			slices.Sort(readTables)
+			if tc.wantTask {
+				assert.Equal(t, []string{"b_bystander/-"}, readTables)
+				assert.Len(t, tl.tasks, 1)
+				return
+			}
+			assert.Empty(t, tl.tasks)
+			assert.Equal(t, []string{"a_add_after/-80", "a_add_after/80-", "b_bystander/-"}, readTables)
+			assert.Equal(t, map[string][]string{"-80": appended, "80-": historianSaved}, savedShardOrders(state))
+		})
 	}
 }
 
@@ -2065,7 +2159,7 @@ func TestColumnOrderChangeScanTimeoutResumesNextSync(t *testing.T) {
 	assert.Equal(t, []*lib.SchemaScanProgress{nil, progress}, resumed)
 	assert.Equal(t, []string{"a_add_after/-", "b_bystander/-"}, readTables)
 	assert.Nil(t, state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].Shards["-"].SchemaScan)
-	assert.Equal(t, historianLive, state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].ColumnOrder)
+	assert.Equal(t, historianLive, state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].SavedColumnOrder("-"))
 }
 
 // stepOverSelection selects id, b and the new column of a_add_after.
@@ -2308,10 +2402,7 @@ func savedOrder(states []lib.SyncState) []string {
 		return nil
 	}
 	ss := states[len(states)-1].Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"]
-	if own, ok := ss.ShardColumnOrders["-"]; ok {
-		return own
-	}
-	return ss.ColumnOrder
+	return ss.SavedColumnOrder("-")
 }
 
 // Round 4 item 2: with UseReplica the order and the VStream can come from

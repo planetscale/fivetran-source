@@ -694,10 +694,11 @@ func TestIntegrationMidTableDDLRaisesResyncTask(t *testing.T) {
 	}
 }
 
-// A column added at the end of the table after the saved cursor is a column
-// change like any other: without the schema tracker (the integration keyspace
-// does not track schema versions) the table is not streamed, and the
-// enable-tracking re-sync Task is raised instead.
+// A column added at the end of the table after the saved cursor and selected
+// in Fivetran is a column change like any other: without the schema tracker
+// (the integration keyspace does not track schema versions) the table is not
+// streamed, and the enable-tracking re-sync Task is raised instead. (An
+// unselected one in a single schema change syncs as on main.)
 func TestIntegrationAddColumnAtEndWithoutTrackerRaisesResyncTask(t *testing.T) {
 	psc := loadIntegrationSource(t)
 	ctx := context.Background()

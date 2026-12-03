@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/pkg/errors"
@@ -51,9 +52,13 @@ type SchemaHistory struct {
 	// Online DDL, the cut-over RENAME), or "".
 	DDL string
 	// DDLCount is the number of DDL events on the table between the cursor
-	// and the position the scan read up to, or -1 if unknown (progress saved
-	// by an older build that did not count them).
+	// and the position the scan read up to.
 	DDLCount int
+	// Complete: the scan read up to the current position (the stop position
+	// when it started), so DDLCount covers every DDL event on the table since
+	// the cursor. An untracked finding does not end the scan early; it ends
+	// incomplete only on a stream error or the scan timeout.
+	Complete bool
 	// Progress is where the scan got to, with everything it learned on the
 	// way, also when it returns an error (for example
 	// ErrSchemaHistoryScanTimeout); nil if it never got past its start. The
@@ -80,12 +85,12 @@ type SchemaScanProgress struct {
 	// Tracked: a schema change seen so far was followed by its VERSION event.
 	Tracked bool `json:"tracked,omitempty"`
 	// Untracked: the scan already found a schema change without a VERSION
-	// event (SchemaHistoryUntracked); a resumed scan reports it at once.
+	// event (SchemaHistoryUntracked); a resumed scan keeps that verdict and
+	// goes on counting DDL events.
 	Untracked bool `json:"untracked,omitempty"`
 	// DDL is the first schema change seen on the table, or "".
 	DDL string `json:"ddl,omitempty"`
-	// DDLs is the number of DDL events on the table seen so far, or -1 if
-	// unknown (see SchemaHistory.DDLCount).
+	// DDLs is the number of DDL events on the table seen so far.
 	DDLs int `json:"ddls,omitempty"`
 	// LastTimestamp is the latest event timestamp seen (dates an undated DDL).
 	LastTimestamp int64 `json:"last_timestamp,omitempty"`
@@ -175,9 +180,9 @@ func (p connectClient) ScanSchemaHistory(ctx context.Context, logger DatabaseLog
 	}
 	from := tc.Position
 	if resume != nil && resume.Position != "" {
-		if resume.Untracked {
-			return SchemaHistory{Verdict: SchemaHistoryUntracked, DDL: resume.DDL, DDLCount: resumedDDLCount(resume), Progress: resume}, nil
-		}
+		// Also after an untracked finding: the scan keeps counting the
+		// table's DDL events up to the current position (see
+		// SchemaHistory.Complete).
 		from = resume.Position
 	} else {
 		resume = nil
@@ -250,13 +255,19 @@ type schemaHistoryTimings struct {
 // nothing about a later one (the tracker may have been turned off since).
 //
 //   - a VERSION event, or any other event, written grace or more after a DDL
-//     event that has no VERSION event yet: SchemaHistoryUntracked (at once);
+//     event that has no VERSION event yet: SchemaHistoryUntracked. The scan
+//     still reads on to stop, counting the table's DDL events, and then
+//     returns with Complete set; a stream error or the scan timeout after
+//     the finding returns SchemaHistoryUntracked without Complete;
 //   - the stream passes stop (the position when the scan started), or stays
 //     at stop for settle, with every DDL event followed by its VERSION event:
 //     SchemaHistoryTracked, or SchemaHistoryNoDDL if there was no DDL event;
 //   - a DDL event and then nothing for liveWait at stop: SchemaHistoryUntracked
 //     if the DDL is older than grace, else ErrSchemaHistoryInconclusive (the
 //     next sync looks again);
+//   - vttablet fails on a row event with more columns than the schema it
+//     decodes the event with (a column dropped after the event, and no schema
+//     version from before the drop): SchemaHistoryUntracked, not Complete;
 //   - ctx's deadline before any of these: ErrSchemaHistoryScanTimeout.
 //
 // A DDL event without a timestamp is dated with the latest event timestamp
@@ -300,8 +311,11 @@ func scanSchemaHistoryStream(ctx context.Context, recv func() (*vtgatepb.VStream
 		reachedStop   bool
 		// position is the last VGTID of the shard the scan read up to.
 		position string
-		// ddls counts the table's DDL events; -1 once unknown.
-		ddls        int
+		// ddls counts the table's DDL events.
+		ddls int
+		// untracked: a DDL event without its VERSION event in time was seen
+		// (here or by the resumed scan); the verdict is SchemaHistoryUntracked.
+		untracked   bool
 		timer       *time.Timer
 		timerC      <-chan time.Time
 		timerForDDL bool
@@ -312,7 +326,8 @@ func scanSchemaHistoryStream(ctx context.Context, recv func() (*vtgatepb.VStream
 		lastTimestamp = resume.LastTimestamp
 		history.DDL = resume.DDL
 		position = resume.Position
-		ddls = resumedDDLCount(resume)
+		ddls = resume.DDLs
+		untracked = resume.Untracked
 	}
 	defer func() {
 		history.DDLCount = ddls
@@ -323,7 +338,7 @@ func scanSchemaHistoryStream(ctx context.Context, recv func() (*vtgatepb.VStream
 			Position:      position,
 			PendingDDLs:   slices.Clone(pendingDDLs),
 			Tracked:       tracked,
-			Untracked:     history.Verdict == SchemaHistoryUntracked,
+			Untracked:     untracked || history.Verdict == SchemaHistoryUntracked,
 			DDL:           history.DDL,
 			DDLs:          ddls,
 			LastTimestamp: lastTimestamp,
@@ -343,16 +358,23 @@ func scanSchemaHistoryStream(ctx context.Context, recv func() (*vtgatepb.VStream
 			timer.Stop()
 		}
 	}()
+	// untrackedVerdict ends the scan after an untracked finding; complete
+	// says whether it read up to stop.
+	untrackedVerdict := func(complete bool) (SchemaHistory, error) {
+		history.Verdict = SchemaHistoryUntracked
+		history.Complete = complete
+		return history, nil
+	}
 	untrackedOrInconclusive := func() (SchemaHistory, error) {
 		// An undated DDL can never be shown to be recent: raise the Task
 		// rather than scan again on every sync.
 		if ddlTime := pendingDDLs[0]; ddlTime == 0 || t.now().Sub(time.Unix(ddlTime, 0)) >= t.grace {
-			history.Verdict = SchemaHistoryUntracked
-			return history, nil
+			return untrackedVerdict(true)
 		}
 		return history, ErrSchemaHistoryInconclusive
 	}
 	noPendingVerdict := func() SchemaHistory {
+		history.Complete = true
 		if tracked {
 			history.Verdict = SchemaHistoryTracked
 		} else {
@@ -370,16 +392,36 @@ func scanSchemaHistoryStream(ctx context.Context, recv func() (*vtgatepb.VStream
 	for {
 		select {
 		case <-ctx.Done():
+			if untracked {
+				return untrackedVerdict(false)
+			}
 			return history, ctxErr()
 		case <-timerC:
+			// Timers only run at stop.
+			if untracked {
+				return untrackedVerdict(true)
+			}
 			if len(pendingDDLs) == 0 {
 				return noPendingVerdict(), nil
 			}
 			return untrackedOrInconclusive()
 		case r := <-ch:
 			if r.err != nil {
+				if untracked {
+					return untrackedVerdict(false)
+				}
 				if ctx.Err() != nil {
 					return history, ctxErr()
+				}
+				if isEventBeyondSchemaError(r.err) {
+					// A row event with more columns than the schema vttablet
+					// decodes it with: a column was dropped after it, and
+					// vttablet has no schema version from before the drop
+					// (the tracker is off, or its history no longer has
+					// that version). It fails before the scan reaches the
+					// DDL, so it is the untracked case.
+					untracked = true
+					return untrackedVerdict(false)
 				}
 				return history, r.err
 			}
@@ -412,9 +454,7 @@ func scanSchemaHistoryStream(ctx context.Context, recv func() (*vtgatepb.VStream
 						ddlTime = lastTimestamp
 					}
 					pendingDDLs = append(pendingDDLs, ddlTime)
-					if ddls >= 0 {
-						ddls++
-					}
+					ddls++
 					if history.DDL == "" {
 						history.DDL = event.GetStatement()
 					}
@@ -427,18 +467,21 @@ func scanSchemaHistoryStream(ctx context.Context, recv func() (*vtgatepb.VStream
 						versionTime = lastTimestamp
 					}
 					if ddlTime := pendingDDLs[0]; ddlTime > 0 && versionTime-ddlTime >= graceSeconds {
-						history.Verdict = SchemaHistoryUntracked
-						return history, nil
+						untracked = true
 					}
 					pendingDDLs = pendingDDLs[1:]
 					tracked = true
 				}
 				if len(pendingDDLs) > 0 && pendingDDLs[0] > 0 && event.GetTimestamp()-pendingDDLs[0] >= graceSeconds {
-					history.Verdict = SchemaHistoryUntracked
-					return history, nil
+					untracked = true
 				}
 			}
-			pending := len(pendingDDLs) > 0
+			if passedStop && untracked {
+				return untrackedVerdict(true)
+			}
+			// After an untracked finding only the DDL count matters: no wait
+			// for VERSION events, just the settle at stop.
+			pending := !untracked && len(pendingDDLs) > 0
 			if passedStop && !pending {
 				return noPendingVerdict(), nil
 			}
@@ -454,15 +497,6 @@ func scanSchemaHistoryStream(ctx context.Context, recv func() (*vtgatepb.VStream
 	}
 }
 
-// resumedDDLCount is the DDL count carried by resume, or -1 when resume saw a
-// schema change but has no count (saved by an older build).
-func resumedDDLCount(resume *SchemaScanProgress) int {
-	if resume.DDLs == 0 && (resume.Tracked || resume.Untracked || resume.DDL != "" || len(resume.PendingDDLs) > 0) {
-		return -1
-	}
-	return resume.DDLs
-}
-
 // positionReached reports whether binlog position pos contains stop (GTID
 // sets). Positions that can't be compared count as not reached: the scan
 // then ends on its timers or its timeout, as before.
@@ -471,13 +505,28 @@ func positionReached(pos, stop string) bool {
 	return err == nil && ok
 }
 
+// isEventBeyondSchemaError reports vttablet's error for a row event that has
+// more columns than the table schema it is decoded with (vstreamer's
+// buildTablePlan: "cannot determine table columns for t: event has [...],
+// schema has [...]"), e.g. an event written before a column was dropped.
+func isEventBeyondSchemaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "cannot determine table columns for ") && strings.Contains(msg, ": event has ") &&
+		strings.Contains(msg, ", schema has ")
+}
+
 // resumedVerdict is the verdict of a resumed scan that had nothing left to
 // read: the earlier scan's findings, with a schema change still waiting for
 // its VERSION event judged like at the end of a scan (untracked once it is
 // older than grace, else inconclusive).
 func resumedVerdict(resume *SchemaScanProgress, grace time.Duration, now func() time.Time) (SchemaHistory, error) {
-	history := SchemaHistory{DDL: resume.DDL, DDLCount: resumedDDLCount(resume), Progress: resume}
+	history := SchemaHistory{DDL: resume.DDL, DDLCount: resume.DDLs, Progress: resume, Complete: true}
 	switch {
+	case resume.Untracked:
+		history.Verdict = SchemaHistoryUntracked
 	case len(resume.PendingDDLs) > 0:
 		if ddlTime := resume.PendingDDLs[0]; ddlTime == 0 || now().Sub(time.Unix(ddlTime, 0)) >= grace {
 			history.Verdict = SchemaHistoryUntracked

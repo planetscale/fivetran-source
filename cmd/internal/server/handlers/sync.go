@@ -134,7 +134,7 @@ keyspaces:
 			)
 			if orderErr := order.changed; orderErr != nil {
 				stepOverColumns = stepOverCandidates(ctx, db, logger, psc, ks.SchemaName, table.TableName, streamState, order, includedColumns(table))
-				tracked, failedShard, hErr := verifySchemaHistory(ctx, db, logger, psc, streamState, orderErr, order)
+				tracked, failedShard, hErr := verifySchemaHistory(ctx, db, logger, psc, streamState, orderErr, order, includedColumns(table))
 				trackedShards = tracked
 				if err := stop(stateKey); err != nil {
 					// A scan cut short by the cancelled sync proves nothing about
@@ -245,9 +245,15 @@ keyspaces:
 
 				columns := includedColumns(table)
 				readCtx := ctx
+				// Read filters the selected columns against the shard's own
+				// live order checked above, not vtgate's (from any one shard):
+				// during an Online DDL the shards cut over on their own.
+				if so := order.shards[shardName]; so != nil && so.live != nil {
+					readCtx = lib.WithShardColumnOrder(readCtx, lib.ShardColumnOrder{Shard: shardName, Columns: so.live})
+				}
 				if r, ok := trackedShards[shardName]; ok {
 					if stepOver := trackedStepOver(logger, ks.SchemaName, table.TableName, shardName, r, stepOverColumns[shardName]); stepOver != nil {
-						readCtx = lib.WithTrackedStepOver(ctx, *stepOver)
+						readCtx = lib.WithTrackedStepOver(readCtx, *stepOver)
 					}
 				}
 				sc, err := (*db).Read(readCtx, logger, *psc, table.TableName, columns, tc, onRow, onCursor, onUpdate)
@@ -428,8 +434,8 @@ type shardColumnOrder struct {
 const errUnknownShardColumnOrder = "the live column order of the shard could not be read"
 
 // checkColumnOrder compares, for every shard of the table, the column order
-// saved for that shard (lib.ShardStates.SavedColumnOrder: its own entry, or
-// else the table-level order of older state) with the shard's own live order,
+// saved for that shard (lib.ShardStates.SavedColumnOrder) with the shard's
+// own live order,
 // if the Serializer knows the source schema (see SourceColumnOrderer).
 //
 // Online DDL cuts every shard over on its own, so vtgate's answer (from one of
@@ -549,7 +555,11 @@ func recordShardColumnOrder(state *lib.SyncState, keyspace, table, shard string,
 // that failed and:
 //
 //   - orderErr with Untracked set for the first shard whose schema change has
-//     no schema version after it (Task: enable the tracker, then re-sync);
+//     no schema version after it (Task: enable the tracker, then re-sync),
+//     unless that shard only got columns added at the end, none of them
+//     selected (see untrackedAppendNotSelected), in exactly one schema change
+//     on the table that the scan counted up to the current position: that
+//     shard syncs as before;
 //   - orderErr unchanged when the client cannot scan, or the scan ran out of
 //     time without getting anywhere (Task: re-sync);
 //   - a *schemaScanIncompleteError when the scan ran out of time after some
@@ -563,7 +573,7 @@ func recordShardColumnOrder(state *lib.SyncState, keyspace, table, shard string,
 //
 // tracked has every shard whose verdict was lib.SchemaHistoryTracked, with
 // the range the scan verified (see trackedStepOver).
-func verifySchemaHistory(ctx context.Context, db *lib.ConnectClient, logger Serializer, psc *lib.PlanetScaleSource, streamState lib.ShardStates, orderErr *ColumnOrderChangedError, order columnOrderCheck) (tracked map[string]trackedRange, failedShard string, err error) {
+func verifySchemaHistory(ctx context.Context, db *lib.ConnectClient, logger Serializer, psc *lib.PlanetScaleSource, streamState lib.ShardStates, orderErr *ColumnOrderChangedError, order columnOrderCheck, selected []string) (tracked map[string]trackedRange, failedShard string, err error) {
 	shards := order.changedShards
 	scanner, ok := (*db).(lib.SchemaHistoryScanner)
 	if !ok {
@@ -620,6 +630,17 @@ func verifySchemaHistory(ctx context.Context, db *lib.ConnectClient, logger Seri
 			return nil, shard, errors.Wrapf(err, "checking the schema history of table %s on shard %s after its column order changed (%s)", orderErr.Table, shard, orderErr.Reason)
 		}
 		if history.Verdict == lib.SchemaHistoryUntracked {
+			// Only for a single schema change: the net change of several
+			// (for example a column added in the middle, dropped again, and
+			// one added at the end) can look like an append while the events
+			// between them have another layout. The scan counts every DDL on
+			// the table only when it read up to the current position.
+			if appended, ok := untrackedAppendNotSelected(streamState.SavedColumnOrder(shard), order.shards[shard], selected); ok && history.Complete && history.DDLCount == 1 {
+				logger.Info(fmt.Sprintf("table %s:%s shard %s: column(s) %s added at the end without the schema tracker, none of them selected; "+
+					"the older binlog events keep their column names (vttablet cuts the current schema down to each event's columns), syncing as usual",
+					orderErr.Keyspace, orderErr.Table, shard, strings.Join(appended, ",")))
+				continue
+			}
 			orderErr.Untracked, orderErr.Shard, orderErr.DDL = true, shard, history.DDL
 			return nil, shard, orderErr
 		}
@@ -638,12 +659,46 @@ func verifySchemaHistory(ctx context.Context, db *lib.ConnectClient, logger Seri
 	return tracked, "", nil
 }
 
+// untrackedAppendNotSelected returns the columns added to the shard and true
+// when the shard's live order is its saved order with columns added at the
+// end only, and none of those columns is selected in Fivetran. Without the
+// schema tracker vttablet decodes an older row event against the current
+// schema cut down to the event's column count, so the older events keep the
+// right column names, and the VStream filter does not ask for the new
+// columns: the table syncs as it did before column orders were checked. A
+// selected new column still gets the Task: Online DDL fills it for the
+// existing rows without row events, so those rows would keep NULL in the
+// destination. When in doubt (unknown live order, no saved order, any other
+// change) it returns false.
+//
+// The caller also requires exactly one DDL on the table since the cursor:
+// this only compares the saved and live orders.
+func untrackedAppendNotSelected(saved []string, so *shardColumnOrder, selected []string) ([]string, bool) {
+	if so == nil || len(saved) == 0 || len(so.live) <= len(saved) {
+		return nil, false
+	}
+	for i, c := range saved {
+		if !strings.EqualFold(c, so.live[i]) {
+			return nil, false
+		}
+	}
+	appended := so.live[len(saved):]
+	for _, c := range appended {
+		for _, sel := range selected {
+			if strings.EqualFold(c, sel) {
+				return nil, false
+			}
+		}
+	}
+	return slices.Clone(appended), true
+}
+
 // trackedRange is the binlog range of one shard that the schema history scan
 // of this sync found tracked (lib.SchemaHistoryTracked): from the shard's
 // saved cursor to the position the scan read up to ("" if unknown).
 type trackedRange struct {
 	cursor, verifiedTo string
-	// ddls is the number of DDL events on the table in the range, or -1.
+	// ddls is the number of DDL events on the table in the range.
 	ddls int
 }
 
@@ -744,7 +799,7 @@ func trackedStepOver(logger Serializer, keyspace, table, shard string, r tracked
 	}
 	prefix := fmt.Sprintf("table %s:%s shard %s: ", keyspace, table, shard)
 	if r.ddls != 1 {
-		logger.Info(fmt.Sprintf("%sthe schema history check saw %d schema changes on the table (-1: unknown); a selected new column will not be stepped over", prefix, r.ddls))
+		logger.Info(fmt.Sprintf("%sthe schema history check saw %d schema changes on the table; a selected new column will not be stepped over", prefix, r.ddls))
 		return nil
 	}
 	logger.Info(fmt.Sprintf("%snew column(s) %s may be left out of binlog events up to %s, written before the tracked schema change that added them",
@@ -921,12 +976,17 @@ func resyncTaskMessage(err error, keyspace, table, shard string) string {
 	// only be decoded correctly once the tracker records schema versions, and
 	// those recorded from now on do not cover the events already written, so
 	// a re-sync is needed after turning it on.
+	// The max age must be 0 (keep every version): the historian needs the
+	// newest schema version recorded before a later schema change, which can
+	// be far older than the binary log retention, and it drops versions older
+	// than the max age (when a newer one loads, and after a vttablet restart),
+	// so older events would be decoded with the current schema again.
 	case errors.As(err, &orderError) && orderError.Untracked:
 		return fmt.Sprintf("Re-sync required: a schema change on table %q in PlanetScale keyspace %q changed its columns "+
 			"(a column added, dropped, renamed or moved), and the keyspace does not track "+
 			"schema versions, so changes made before the schema change cannot be read with the right column names. "+
 			"To fix this, enable the VTTablet parameter track_schema_versions for keyspace %q in PlanetScale (with schema-version-max-age-seconds "+
-			"set to 0 or at least as long as the binary log retention), then go to the connection's Settings tab in Fivetran and click \"Resync all data\".",
+			"set to 0, so that no schema version is ever purged), then go to the connection's Settings tab in Fivetran and click \"Resync all data\".",
 			table, keyspace, keyspace)
 	// Any other column order change (the client could not check the schema
 	// history) gets the same text: it is the same kind of schema change, and
