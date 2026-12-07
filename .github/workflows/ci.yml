@@ -94,3 +94,74 @@ jobs:
 
               make test-integration-stress
             '
+
+  # End-to-end schema change matrix (make test-e2e): every schema change is a
+  # deploy request into a PlanetScale database, so a run takes about an hour
+  # per keyspace. It runs on pushes to main and on pull requests labeled "e2e".
+  #
+  # It has no static secrets: planetscale/auth-action exchanges the job's
+  # GitHub OIDC token for a short-lived PlanetScale service token, and the
+  # test creates its own branch password with it. The job is skipped until the
+  # repository variables E2E_PS_ORG, E2E_PS_OIDC_TRUST and E2E_PS_DATABASE are
+  # set. The database needs a production branch (E2E_PS_BRANCH, default main)
+  # with safe migrations on and three keyspaces: <database> (unsharded),
+  # <database>_sharded, and <database>_tracked (sharded, with the vttablet
+  # parameter track_schema_versions on).
+  e2e-tests:
+    name: E2E (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    if: >-
+      vars.E2E_PS_OIDC_TRUST != '' &&
+      (github.event_name == 'push' ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        contains(github.event.pull_request.labels.*.name, 'e2e')))
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+    # Deploy requests queue per database: one keyspace, and one run, at a time.
+    concurrency:
+      group: e2e-tests-${{ github.repository }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - name: unsharded, tracker off
+            keyspace_suffix: ""
+            tracker: "off"
+          - name: sharded, tracker off
+            keyspace_suffix: "_sharded"
+            tracker: "off"
+          - name: sharded, tracker on
+            keyspace_suffix: "_tracked"
+            tracker: "on"
+
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+
+      - uses: planetscale/setup-pscale-action@b6a50ee45b4b24944e1d8de6e57b3a5f6476a1af # v1
+
+      - uses: planetscale/auth-action@aa8f73f656f858eb798916ce2fe9769ab1ba0d76 # v1.0.0
+        id: planetscale-auth
+        with:
+          organization: ${{ vars.E2E_PS_ORG }}
+          oidc-trust: ${{ vars.E2E_PS_OIDC_TRUST }}
+
+      - name: Run e2e tests
+        env:
+          PLANETSCALE_SERVICE_TOKEN_ID: ${{ steps.planetscale-auth.outputs.service-token-id }}
+          PLANETSCALE_SERVICE_TOKEN: ${{ steps.planetscale-auth.outputs.service-token }}
+          E2E_PS_ORG: ${{ vars.E2E_PS_ORG }}
+          E2E_PS_DATABASE: ${{ vars.E2E_PS_DATABASE }}
+          E2E_PS_BRANCH: ${{ vars.E2E_PS_BRANCH || 'main' }}
+          E2E_KEYSPACE: ${{ format('{0}{1}', vars.E2E_PS_DATABASE, matrix.keyspace_suffix) }}
+          E2E_TRACKER: ${{ matrix.tracker }}
+        run: make test-e2e

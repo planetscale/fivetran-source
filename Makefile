@@ -51,6 +51,10 @@ test-integration: proto
 test-integration-stress: proto
 	@INTEGRATION_STRESS=1 go test -tags=integration -run TestIntegration -count=1 -timeout 20m -v ./cmd/internal/server/handlers
 
+.PHONY: test-e2e
+test-e2e: proto
+	@E2E=1 go test -tags=integration -run TestE2E -count=1 -timeout 180m -v ./cmd/internal/server/handlers
+
 .PHONY: build
 build: proto/connector_sdk.proto
 	@CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" ./...
