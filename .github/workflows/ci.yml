@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+    # "labeled" so that adding the "e2e" label starts the end-to-end job.
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches:
       - main
