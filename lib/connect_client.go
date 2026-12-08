@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -177,12 +178,24 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 		cutOversSteppedOver int
 		// stepOverErr is vttablet's error that started the reduced stream.
 		stepOverErr error
+		// reducedStart is the cursor the reduced stream started from. While
+		// stopAtDDL is set nothing past it is checkpointed or returned for
+		// the caller to keep: the reduced stream leaves columns out, which
+		// is only lossless once it reaches the DDL that added them.
+		reducedStart *SerializedCursor
 	)
+	// resumeCursor is the cursor the caller may keep when Read stops early.
+	resumeCursor := func() *SerializedCursor {
+		if stopAtDDL && reducedStart != nil {
+			return reducedStart
+		}
+		return currentSerializedCursor
+	}
 	// refuseStepOver ends the read with vttablet's original error, which
 	// raises the re-sync Task.
 	refuseStepOver := func(why string) (*SerializedCursor, error) {
 		logger.Warning(fmt.Sprintf("%snot stepping over the schema change: %s", preamble, why))
-		return currentSerializedCursor, errors.Wrapf(stepOverErr, "PlanetScale VStream cannot continue incremental replication for table %s after a schema change (%s); "+
+		return resumeCursor(), errors.Wrapf(stepOverErr, "PlanetScale VStream cannot continue incremental replication for table %s after a schema change (%s); "+
 			"run a Fivetran historical re-sync for this connection to recover", tableName, why)
 	}
 
@@ -197,6 +210,11 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 		// A LastKnownPk cursor is still in the historical copy phase and must
 		// resume even when the binlog position has not advanced.
 		if currentPosition.LastKnownPk == nil && latestCursorPosition == currentPosition.Position {
+			if stopAtDDL {
+				// Same as a reduced stream that ends at the stop position
+				// without a DDL for the table (see below).
+				return refuseStepOver("the stream reached the current position without passing the schema change that added the column")
+			}
 			logger.Info(preamble + "no new rows found, exiting")
 			return TableCursorToSerializedCursor(currentPosition)
 		}
@@ -204,7 +222,13 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 		logger.Info(fmt.Sprintf(preamble+"syncing rows with cursor [%v]", currentPosition))
 
 		previousPosition := cloneTableCursor(currentPosition)
-		currentPosition, err = p.sync(ctx, logger, tableName, streamColumns, stopAtDDL, currentPosition, latestCursorPosition, ps, tabletType, readDuration, onResult, onCursor, onUpdate)
+		// No checkpoints from a reduced stream: Read checkpoints the cursor
+		// itself once the stream passed the verified schema change.
+		syncOnCursor := onCursor
+		if stopAtDDL {
+			syncOnCursor = nil
+		}
+		currentPosition, err = p.sync(ctx, logger, tableName, streamColumns, stopAtDDL, currentPosition, latestCursorPosition, ps, tabletType, readDuration, onResult, syncOnCursor, onUpdate)
 		madeProgress := tableCursorMadeProgress(previousPosition, currentPosition)
 		if tableCursorHasProgress(currentPosition) {
 			currentSerializedCursor, sErr = TableCursorToSerializedCursor(currentPosition)
@@ -229,6 +253,7 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 			logger.Info(fmt.Sprintf("%spassed the schema change, resuming with columns %s", preamble, strings.Join(existingColumns, ",")))
 			streamColumns = existingColumns
 			stopAtDDL = false
+			reducedStart = nil
 			continue
 		}
 		if stopAtDDL && errors.Is(err, io.EOF) {
@@ -241,7 +266,7 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 			// drains) before it reached the stop position: keep the cursor,
 			// but the shard was not read up to the current position.
 			logger.Info(fmt.Sprintf("%sthe stream ended before it reached the current position; stopping with cursor [%v]", preamble, currentPosition))
-			return currentSerializedCursor, ErrReadStoppedEarly
+			return resumeCursor(), ErrReadStoppedEarly
 		}
 		if err != nil {
 			if s, ok := status.FromError(err); ok {
@@ -261,6 +286,7 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 						// The copy reads the current table: every column, and no
 						// step-over (the verified cursor is gone).
 						streamColumns, stopAtDDL, canStepOver = existingColumns, false, false
+						reducedStart = nil
 
 						currentSerializedCursor, sErr = TableCursorToSerializedCursor(currentPosition)
 						if sErr != nil {
@@ -294,6 +320,11 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 						}
 						if !stopAtDDL {
 							cutOversSteppedOver++
+							start, sErr := TableCursorToSerializedCursor(currentPosition)
+							if sErr != nil {
+								return currentSerializedCursor, errors.Wrap(sErr, "unable to serialize current position")
+							}
+							reducedStart = start
 						}
 						stepOverErr = err
 						steppedOver = append(steppedOver, missing)
@@ -344,13 +375,17 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 					}); ok {
 						if err := serializer.SendWarningAlert(warningMessage); err != nil {
 							logger.Warning(fmt.Sprintf("Failed to send warning message: %v", err))
+							// Still ErrReadStoppedEarly (keep the cursor), but the
+							// caller also sees the send failure (for example a
+							// broken output stream) and stops the sync.
+							return resumeCursor(), fmt.Errorf("%w; sending the warning failed: %w", ErrReadStoppedEarly, err)
 						}
 					} else {
 						// Fallback to regular warning log if serializer doesn't support SendWarningAlert
 						logger.Warning(warningMessage)
 					}
 
-					return currentSerializedCursor, ErrReadStoppedEarly
+					return resumeCursor(), ErrReadStoppedEarly
 				}
 
 				// Apply exponential backoff only for timeouts that did not move the cursor.
@@ -1310,9 +1345,12 @@ var errStreamEnded = errors.New("the vstream ended before it reached the stop po
 // position.
 var ErrReadStoppedEarly = errors.New("read stopped before reaching the current position")
 
+// vstreamFieldsArePositional reports whether fields are the positional names
+// vttablet gives the columns of an event it could not match to a table schema:
+// exactly @1, @2, ... in order. A quoted column name like `@id` is a real name.
 func vstreamFieldsArePositional(fields []*query.Field) bool {
-	for _, f := range fields {
-		if !strings.HasPrefix(f.GetName(), "@") {
+	for i, f := range fields {
+		if f.GetName() != "@"+strconv.Itoa(i+1) {
 			return false
 		}
 	}

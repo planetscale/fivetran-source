@@ -193,7 +193,14 @@ func (p connectClient) ScanSchemaHistory(ctx context.Context, logger DatabaseLog
 	}
 	preamble := fmt.Sprintf("[%v:%v shard:%v tabletType:%s] ", ps.Database, tableName, tc.Shard, tabletType)
 
-	stop, err := p.getLatestCursorPosition(ctx, tc.Shard, tc.Keyspace, tableName, ps, tabletType)
+	// The scan's end is read from the primary, also with UseReplica: every
+	// tablet of the shard has applied a subset of the primary's GTIDs, so a
+	// primary position read after the caller read the shard's column order
+	// (on any tablet) contains every schema change that order reflects. A
+	// replica that lags behind it is streamed until it gets there (or the
+	// scan times out and resumes next sync), so a No DDL verdict always
+	// covers the change.
+	stop, err := p.getLatestCursorPosition(ctx, tc.Shard, tc.Keyspace, tableName, ps, psdbconnect.TabletType_primary)
 	if err != nil {
 		// Both are kept in the chain: errors.Is for the sentinel, and the
 		// gRPC status of err for the caller's connection-wide check.
@@ -329,20 +336,38 @@ func scanSchemaHistoryStream(ctx context.Context, recv func() (*vtgatepb.VStream
 		ddls = resume.DDLs
 		untracked = resume.Untracked
 	}
-	defer func() {
-		history.DDLCount = ddls
+	// saved is what the scan learned up to position, and only up to it: a
+	// resumed scan replays every event after position. It is taken at a VGTID
+	// event and right after a DDL event (whose VGTID comes just before it),
+	// never between a VERSION event and its transaction's VGTID (vttablet can
+	// flush a VERSION event first): a resumed scan replaying that VERSION must
+	// not find its DDL already resolved, or it resolves the next one.
+	var saved *SchemaScanProgress
+	snapshot := func() {
 		if position == "" {
 			return
 		}
-		history.Progress = &SchemaScanProgress{
+		saved = &SchemaScanProgress{
 			Position:      position,
 			PendingDDLs:   slices.Clone(pendingDDLs),
 			Tracked:       tracked,
-			Untracked:     untracked || history.Verdict == SchemaHistoryUntracked,
+			Untracked:     untracked,
 			DDL:           history.DDL,
 			DDLs:          ddls,
 			LastTimestamp: lastTimestamp,
 		}
+	}
+	snapshot()
+	defer func() {
+		history.DDLCount = ddls
+		if saved == nil {
+			return
+		}
+		progress := *saved
+		if history.Verdict == SchemaHistoryUntracked {
+			progress.Untracked = true
+		}
+		history.Progress = &progress
 	}()
 	graceSeconds := int64(t.grace / time.Second)
 	setTimer := func(d time.Duration, forDDL bool) {
@@ -439,6 +464,7 @@ func scanSchemaHistoryStream(ctx context.Context, recv func() (*vtgatepb.VStream
 				case binlogdatapb.VEventType_VGTID:
 					if pos := vgtidPositionForShard([]*binlogdatapb.VEvent{event}, keyspace, shard); pos != "" {
 						position = pos
+						snapshot()
 						// GTID sets, not strings: the stream need not emit
 						// the exact stop VGTID (see positionAtLeast).
 						switch {
@@ -458,6 +484,7 @@ func scanSchemaHistoryStream(ctx context.Context, recv func() (*vtgatepb.VStream
 					if history.DDL == "" {
 						history.DDL = event.GetStatement()
 					}
+					snapshot()
 				case binlogdatapb.VEventType_VERSION:
 					if len(pendingDDLs) == 0 {
 						break

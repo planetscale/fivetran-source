@@ -8,6 +8,8 @@ import (
 
 	"github.com/pkg/errors"
 	"vitess.io/vitess/go/mysql/replication"
+	"vitess.io/vitess/go/vt/schema"
+	"vitess.io/vitess/go/vt/sqlparser"
 )
 
 // TrackedStepOver lets Read leave columns out of the VStream filter while it
@@ -204,4 +206,95 @@ func AddedColumns(saved, current []string) (added []string, onlyAdded bool) {
 		}
 	}
 	return added, true
+}
+
+// ddlParser parses the schema change a schema history scan saw
+// (StepOverDDLBlocker).
+var ddlParser = sqlparser.NewTestParser()
+
+// StepOverDDLBlocker returns why the schema change ddl, the one DDL event on
+// table that the schema history scan saw (SchemaHistory.DDL), must not be
+// stepped over, or "" if it may. Column names alone cannot tell a column
+// added from one renamed and re-added (RENAME COLUMN a TO b, ADD COLUMN a
+// turns [id,a] into [id,b,a] with the old values in b), so the statement
+// itself has to show a plain addition:
+//
+//   - the cut-over of a Vitess Online DDL migration (a RENAME TABLE that
+//     swaps a Vitess internal table in as table): PlanetScale deploy requests
+//     refuse RENAME COLUMN, so its columns are matched by name;
+//   - a direct ALTER TABLE on table whose every option is ADD COLUMN.
+//
+// Anything else (a rename, CHANGE or MODIFY COLUMN, a drop, any other alter
+// option, several statements, a statement that does not parse fully, or no
+// statement at all) is refused, and the read raises the re-sync Task.
+func StepOverDDLBlocker(ddl, table string) string {
+	ddl = strings.TrimSpace(ddl)
+	if ddl == "" {
+		return "the schema history check has no statement for the schema change"
+	}
+	pieces, err := ddlParser.SplitStatementToPieces(ddl)
+	if err != nil || len(pieces) != 1 {
+		return "the schema change is not a single statement"
+	}
+	stmt, err := ddlParser.Parse(pieces[0])
+	if err != nil {
+		return "the schema change statement could not be parsed"
+	}
+	switch s := stmt.(type) {
+	case *sqlparser.RenameTable:
+		if isOnlineDDLCutOver(s, table) {
+			return ""
+		}
+		return "the schema change is a RENAME TABLE that is not a Vitess Online DDL cut-over"
+	case *sqlparser.AlterTable:
+		if !s.FullyParsed {
+			return "the schema change statement could not be parsed"
+		}
+		if s.Table.Name.String() != table {
+			return "the schema change is an ALTER TABLE of another table"
+		}
+		if s.PartitionSpec != nil || s.PartitionOption != nil || len(s.AlterOptions) == 0 {
+			return "the schema change is not only ADD COLUMN"
+		}
+		for _, o := range s.AlterOptions {
+			if _, ok := o.(*sqlparser.AddColumns); !ok {
+				return "the schema change is not only ADD COLUMN"
+			}
+		}
+		return ""
+	default:
+		return "the schema change is neither an ALTER TABLE nor a Vitess Online DDL cut-over"
+	}
+}
+
+// isOnlineDDLCutOver reports whether r is the cut-over of a Vitess Online
+// DDL migration on table: exactly one pair renames a Vitess internal table
+// (e.g. _vt_vrp_<uuid>_<timestamp>_) to table, and every other table it
+// names is table or a Vitess internal table.
+func isOnlineDDLCutOver(r *sqlparser.RenameTable, table string) bool {
+	swappedIn := 0
+	for _, pair := range r.TablePairs {
+		from, to := pair.FromTable.Name.String(), pair.ToTable.Name.String()
+		if to == table {
+			if !isVitessInternalTable(from) {
+				return false
+			}
+			swappedIn++
+			continue
+		}
+		for _, name := range []string{from, to} {
+			if name != table && !isVitessInternalTable(name) {
+				return false
+			}
+		}
+	}
+	return swappedIn == 1
+}
+
+// ptOSCTableName matches the shadow tables of pt-online-schema-change, which
+// Vitess also counts as internal but which is not a deploy request.
+var ptOSCTableName = regexp.MustCompile(`^_.+_(old|new)$`)
+
+func isVitessInternalTable(name string) bool {
+	return schema.IsInternalOperationTableName(name) && !ptOSCTableName.MatchString(name)
 }

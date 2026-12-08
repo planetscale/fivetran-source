@@ -223,7 +223,23 @@ keyspaces:
 			}
 
 			// Second pass: perform the actual sync for each shard
+			// shardsRead: shards of the table already read in this pass.
+			shardsRead := 0
 			for shardName, shardState := range streamState.Shards {
+				// The shard's order was checked before the schema history scan
+				// and the earlier shards' reads: a column added on it since
+				// would be left out of the filter, and the rows after its
+				// cut-over would lose it for good once the cursor moves on.
+				if so := order.shards[shardName]; so != nil && so.live != nil && (order.changed != nil || shardsRead > 0) {
+					if why := shardColumnOrderMoved(ctx, db, psc, ks.SchemaName, table.TableName, shardName, so.live, len(streamState.Shards) == 1 && shardName == "-"); why != "" {
+						summary := logSkippedTable(logger, stateKey, errors.New(why))
+						if firstErr == nil {
+							firstErr = status.Error(codes.Internal, fmt.Sprintf("failed to download rows for table : %s , error : %s", table.TableName, summary))
+						}
+						break
+					}
+				}
+				shardsRead++
 				// The shard's live column order is saved once the shard's
 				// cursor is known not to be behind it (see pendingColumnOrder).
 				pending := newPendingColumnOrder(ctx, db, logger, psc, state, ks.SchemaName, table.TableName, shardName, order.shards[shardName])
@@ -268,7 +284,10 @@ keyspaces:
 					// Read gave up after repeated timeouts (it already sent a
 					// Warning), or vtgate ended the stream early: keep the cursor
 					// it reached, but the shard was not read up to the current
-					// position, so its live column order is not saved.
+					// position, so its live column order is not saved. A failure
+					// to send that Warning is noted, so a broken output stream
+					// stops the sync before the next table.
+					_ = noteOutput(err)
 					err = nil
 				}
 				var suspected *lib.SuspectedBinlogExpirationError
@@ -433,6 +452,12 @@ type shardColumnOrder struct {
 // changed order (schema history scan, or the Task), never passed silently.
 const errUnknownShardColumnOrder = "the live column order of the shard could not be read"
 
+// errUntrackedScanFinding is the Reason of a ColumnOrderChangedError for a
+// shard whose live order matches its saved order again, but whose cursor
+// carries an untracked finding of an earlier schema history scan
+// (SchemaScanProgress.Untracked): it stays blocked until the cursor is reset.
+const errUntrackedScanFinding = "an earlier schema history check of the shard's cursor found a schema change without a schema version"
+
 // checkColumnOrder compares, for every shard of the table, the column order
 // saved for that shard (lib.ShardStates.SavedColumnOrder) with the shard's
 // own live order,
@@ -474,13 +499,19 @@ func checkColumnOrder(ctx context.Context, db *lib.ConnectClient, logger Seriali
 	}
 	slices.Sort(shards)
 	unsharded := len(shards) == 1 && shards[0] == "-"
+	// freshFailed: the live order of an unsharded table could not be read
+	// again. The order from the start of the sync may predate a schema
+	// change, so the shard's live order is unknown (checked like a changed
+	// order), not taken from the start of the sync.
+	freshFailed := false
 	if reader, ok := (*db).(lib.ColumnOrderReader); ok && unsharded {
 		fresh, err := reader.ColumnOrder(ctx, keyspace, table)
 		switch {
 		case err == nil && len(fresh) > 0:
 			current = fresh
 		case err != nil && !errors.Is(err, lib.ErrColumnOrderUnavailable):
-			logger.Info(fmt.Sprintf("table %s:%s: could not read the live column order (%v); using the one from the start of the sync", keyspace, table, err))
+			freshFailed = true
+			logger.Info(fmt.Sprintf("table %s:%s: could not read the live column order (%v); checking the table's schema history instead", keyspace, table, err))
 		}
 	}
 	shardReader, _ := (*db).(lib.ShardColumnOrderReader)
@@ -492,7 +523,9 @@ func checkColumnOrder(ctx context.Context, db *lib.ConnectClient, logger Seriali
 		saved := streamState.SavedColumnOrder(shard)
 		if unsharded {
 			// Unsharded keyspace: vtgate's order is the one shard's.
-			so.live = slices.Clone(current)
+			if !freshFailed {
+				so.live = slices.Clone(current)
+			}
 		} else {
 			var err error
 			if shardReader == nil {
@@ -518,7 +551,14 @@ func checkColumnOrder(ctx context.Context, db *lib.ConnectClient, logger Seriali
 			reason = lib.ColumnOrderChange(saved, so.live)
 		}
 		if reason == "" {
-			continue
+			if scan := streamState.Shards[shard].SchemaScan; scan != nil && scan.Untracked {
+				// An earlier scan of this cursor found a schema change without
+				// a schema version: reverting the change (a natural reaction
+				// to the Task) does not make the events in between decodable.
+				reason = errUntrackedScanFinding
+			} else {
+				continue
+			}
 		}
 		check.changedShards = append(check.changedShards, shard)
 		if check.changed == nil {
@@ -533,6 +573,43 @@ func checkColumnOrder(ctx context.Context, db *lib.ConnectClient, logger Seriali
 		}
 	}
 	return check
+}
+
+// shardColumnOrderMoved reads the shard's live column order again, just
+// before the shard is read, and returns why the table must be skipped in this
+// sync (a plain error, so Fivetran retries and the next sync checks the
+// order again), or "" if it is still checked, the order read by
+// checkColumnOrder. A client that cannot read it again keeps that order.
+func shardColumnOrderMoved(ctx context.Context, db *lib.ConnectClient, psc *lib.PlanetScaleSource, keyspace, table, shard string, checked []string, unsharded bool) string {
+	var (
+		live []string
+		err  error
+	)
+	switch {
+	case unsharded:
+		reader, ok := (*db).(lib.ColumnOrderReader)
+		if !ok {
+			return ""
+		}
+		live, err = reader.ColumnOrder(ctx, keyspace, table)
+	default:
+		reader, ok := (*db).(lib.ShardColumnOrderReader)
+		if !ok {
+			return ""
+		}
+		live, err = reader.ShardColumnOrder(ctx, *psc, keyspace, shard, table)
+	}
+	if errors.Is(err, lib.ErrColumnOrderUnavailable) {
+		return ""
+	}
+	if err != nil || len(live) == 0 {
+		return fmt.Sprintf("the live column order of shard %s could not be read again before reading it (%v); the next sync checks it again", shard, err)
+	}
+	if !slices.Equal(live, checked) {
+		return fmt.Sprintf("the column order of shard %s changed during this sync (checked: %s; now: %s); the next sync checks it again",
+			shard, strings.Join(checked, ","), strings.Join(live, ","))
+	}
+	return ""
 }
 
 // recordShardColumnOrder saves order as the shard's column order (see
@@ -592,7 +669,14 @@ func verifySchemaHistory(ctx context.Context, db *lib.ConnectClient, logger Seri
 			continue
 		}
 		resume := streamState.Shards[shard].SchemaScan
+		scanFrom := tc.Position
+		if resume != nil && resume.Position != "" {
+			scanFrom = resume.Position
+		}
 		history, err := scanner.ScanSchemaHistory(ctx, logger, *psc, orderErr.Table, tc, resume)
+		// scanAdvanced: the scan streamed past where it started, so the
+		// binary logs at the saved position were there.
+		scanAdvanced := history.Progress != nil && history.Progress.Position != scanFrom
 		if history.Progress != nil {
 			// Saved whatever the outcome: the scan read every event up to
 			// Progress.Position, and only this cursor's next scan uses it.
@@ -624,7 +708,9 @@ func verifySchemaHistory(ctx context.Context, db *lib.ConnectClient, logger Seri
 				return nil, shard, rErr
 			}
 			continue
-		case lib.IsVStreamTabletNotFoundError(err, tabletType):
+		case lib.IsVStreamTabletNotFoundError(err, tabletType) && !scanAdvanced:
+			// Like lib.Read: only before any progress. A tablet lost
+			// mid-scan is a plain error (below), so Fivetran retries.
 			return nil, shard, &lib.SuspectedBinlogExpirationError{Keyspace: tc.Keyspace, Shard: shard, Table: orderErr.Table, Err: err}
 		case err != nil:
 			return nil, shard, errors.Wrapf(err, "checking the schema history of table %s on shard %s after its column order changed (%s)", orderErr.Table, shard, orderErr.Reason)
@@ -639,6 +725,9 @@ func verifySchemaHistory(ctx context.Context, db *lib.ConnectClient, logger Seri
 				logger.Info(fmt.Sprintf("table %s:%s shard %s: column(s) %s added at the end without the schema tracker, none of them selected; "+
 					"the older binlog events keep their column names (vttablet cuts the current schema down to each event's columns), syncing as usual",
 					orderErr.Keyspace, orderErr.Table, shard, strings.Join(appended, ",")))
+				// Accepted: the finding must not block the shard once its
+				// saved order catches up (see errUntrackedScanFinding).
+				streamState.Shards[shard].SchemaScan = nil
 				continue
 			}
 			orderErr.Untracked, orderErr.Shard, orderErr.DDL = true, shard, history.DDL
@@ -648,7 +737,7 @@ func verifySchemaHistory(ctx context.Context, db *lib.ConnectClient, logger Seri
 			if tracked == nil {
 				tracked = map[string]trackedRange{}
 			}
-			r := trackedRange{cursor: tc.Position, ddls: history.DDLCount}
+			r := trackedRange{cursor: tc.Position, ddls: history.DDLCount, ddl: history.DDL}
 			if history.Progress != nil {
 				r.verifiedTo = history.Progress.Position
 			}
@@ -700,6 +789,8 @@ type trackedRange struct {
 	cursor, verifiedTo string
 	// ddls is the number of DDL events on the table in the range.
 	ddls int
+	// ddl is the statement of the first of them (lib.SchemaHistory.DDL).
+	ddl string
 }
 
 // stepOverCandidates returns, for every changed shard of the table, the
@@ -800,6 +891,12 @@ func trackedStepOver(logger Serializer, keyspace, table, shard string, r tracked
 	prefix := fmt.Sprintf("table %s:%s shard %s: ", keyspace, table, shard)
 	if r.ddls != 1 {
 		logger.Info(fmt.Sprintf("%sthe schema history check saw %d schema changes on the table; a selected new column will not be stepped over", prefix, r.ddls))
+		return nil
+	}
+	// Column names alone cannot tell an added column from a renamed and
+	// re-added one: the statement must show a plain addition.
+	if why := lib.StepOverDDLBlocker(r.ddl, table); why != "" {
+		logger.Info(fmt.Sprintf("%s%s; a selected new column will not be stepped over", prefix, why))
 		return nil
 	}
 	logger.Info(fmt.Sprintf("%snew column(s) %s may be left out of binlog events up to %s, written before the tracked schema change that added them",

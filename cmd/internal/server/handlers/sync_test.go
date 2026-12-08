@@ -1791,10 +1791,40 @@ func TestColumnOrderFallsBackToSourceSchemaWhenFreshReadFails(t *testing.T) {
 	db.(*lib.TestConnectClient).ColumnOrderFn = func(ctx context.Context, keyspace, table string) ([]string, error) {
 		return nil, errors.New("information_schema unavailable")
 	}
+	var scanned []string
+	db.(*lib.TestConnectClient).ScanSchemaHistoryFn = func(ctx context.Context, logger lib.DatabaseLogger, ps lib.PlanetScaleSource, table string, tc *psdbconnect.TableCursor, resume *lib.SchemaScanProgress) (lib.SchemaHistory, error) {
+		scanned = append(scanned, table)
+		return lib.SchemaHistory{Verdict: lib.SchemaHistoryNoDDL, Complete: true}, nil
+	}
 	assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
+	// The order from the start of the sync may predate a schema change: the
+	// live order is unknown, so the schema history is checked, not skipped.
+	assert.Equal(t, []string{"a_add_after", "b_bystander"}, scanned)
 	assert.Equal(t, []string{"a_add_after/-", "b_bystander/-"}, readTables)
+	// An unknown live order is never saved.
 	assert.Equal(t, historianSaved, state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].SavedColumnOrder("-"))
 	assert.Contains(t, strings.Join(tl.infos, "\n"), "could not read the live column order")
+}
+
+// Without a schema history scan, an unsharded table whose live order could
+// not be read again is skipped with a plain error (the next sync retries),
+// not streamed with the order from the start of the sync, and gets no Task.
+func TestColumnOrderUnknownWhenFreshReadFailsWithoutScanner(t *testing.T) {
+	psc := &lib.PlanetScaleSource{}
+	state := historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
+	tl := historianTestLogger(historianSaved)
+	var readTables []string
+	db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+	db.(*lib.TestConnectClient).ColumnOrderFn = func(ctx context.Context, keyspace, table string) ([]string, error) {
+		return nil, errors.New("information_schema unavailable")
+	}
+	err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after"))
+	if !assert.Error(t, err) {
+		return
+	}
+	assert.Contains(t, err.Error(), "whose live column order could not be read")
+	assert.Empty(t, readTables)
+	assert.Empty(t, tl.tasks)
 }
 
 // shardOrders answers shard-targeted column order reads from a map
@@ -2176,8 +2206,12 @@ func stepOverSelection(selected ...string) *fivetransdk.Selection_WithSchema {
 	}}
 }
 
+// onlineDDLCutOver is the cut-over of a Vitess Online DDL migration on
+// a_add_after (what a deploy request runs).
+const onlineDDLCutOver = "RENAME TABLE `a_add_after` TO `_vt_hld_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_`, `_vt_vrp_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_` TO `a_add_after`, `_vt_hld_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_` TO `_vt_vrp_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_`"
+
 var trackedTo30 = lib.SchemaHistory{
-	Verdict: lib.SchemaHistoryTracked, DDL: "RENAME TABLE ...", DDLCount: 1,
+	Verdict: lib.SchemaHistoryTracked, DDL: onlineDDLCutOver, DDLCount: 1,
 	Progress: &lib.SchemaScanProgress{Position: "MySQL56/old:1-30", Tracked: true, DDLs: 1},
 }
 
@@ -2332,7 +2366,7 @@ func TestTrackedStepOverPerShard(t *testing.T) {
 
 	t.Run("only the tracked shard", func(t *testing.T) {
 		got, tasks := runStepOver(t, stepOverCase{
-			verdicts:  map[string]lib.SchemaHistory{"-80": {Verdict: lib.SchemaHistoryTracked, DDLCount: 1, Progress: &lib.SchemaScanProgress{Position: "MySQL56/s1:1-30", DDLs: 1}}},
+			verdicts:  map[string]lib.SchemaHistory{"-80": {Verdict: lib.SchemaHistoryTracked, DDL: onlineDDLCutOver, DDLCount: 1, Progress: &lib.SchemaScanProgress{Position: "MySQL56/s1:1-30", DDLs: 1}}},
 			positions: positions, live: historianLive, details: details,
 			perShard: map[string][]string{"a_add_after/-80": historianLive, "a_add_after/80-": historianSaved, "b_bystander/-": {"id", "b"}},
 		})
@@ -2347,7 +2381,7 @@ func TestTrackedStepOverPerShard(t *testing.T) {
 		assert.Nil(t, v)
 	})
 	t.Run("unknown shard order", func(t *testing.T) {
-		tracked := lib.SchemaHistory{Verdict: lib.SchemaHistoryTracked, DDLCount: 1, Progress: &lib.SchemaScanProgress{Position: "MySQL56/s1:1-30", DDLs: 1}}
+		tracked := lib.SchemaHistory{Verdict: lib.SchemaHistoryTracked, DDL: onlineDDLCutOver, DDLCount: 1, Progress: &lib.SchemaScanProgress{Position: "MySQL56/s1:1-30", DDLs: 1}}
 		got, tasks := runStepOver(t, stepOverCase{
 			verdicts:  map[string]lib.SchemaHistory{"-80": tracked, "80-": tracked},
 			positions: positions, live: historianLive, details: details,
@@ -2514,5 +2548,142 @@ func TestStepOverDetailsReadBeforeScan(t *testing.T) {
 	assert.NotNil(t, got)
 	if assert.Len(t, calls, 2) {
 		assert.Equal(t, []string{"details", "scan"}, calls)
+	}
+}
+
+// Thread r4792170343: a direct ALTER that renames a column and re-adds its
+// name looks like an addition by column names; the statement refuses the
+// step-over (the read then raises the re-sync Task), while a deploy
+// request's cut-over and a plain direct ADD COLUMN keep it.
+func TestTrackedStepOverGatedOnTheDDL(t *testing.T) {
+	tl := historianTestLogger(historianSaved)
+	r := trackedRange{cursor: "MySQL56/old:1-10", verifiedTo: "MySQL56/old:1-30", ddls: 1}
+	for ddl, offered := range map[string]bool{
+		onlineDDLCutOver: true,
+		"ALTER TABLE a_add_after ADD COLUMN c INT NULL":                       true,
+		"ALTER TABLE a_add_after RENAME COLUMN a TO b, ADD COLUMN a INT NULL": false,
+		"ALTER TABLE a_add_after CHANGE COLUMN a b INT NULL":                  false,
+		"not sql": false,
+		"":        false,
+	} {
+		r.ddl = ddl
+		got := trackedStepOver(tl, "SalesDB", "a_add_after", "-", r, []string{"c"})
+		assert.Equal(t, offered, got != nil, ddl)
+	}
+}
+
+// Thread r4792169919: the order checked before the schema history scan is
+// read again just before the read; if it moved (or can't be read) the table
+// is skipped with a plain error, no Task, and nothing is read with the stale
+// filter.
+func TestColumnOrderReadAgainBeforeTheRead(t *testing.T) {
+	for name, second := range map[string]func() ([]string, error){
+		"order changed":  func() ([]string, error) { return append(slices.Clone(historianLive), "added_meanwhile"), nil },
+		"order not read": func() ([]string, error) { return nil, errors.New("information_schema unavailable") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			psc := &lib.PlanetScaleSource{}
+			state := historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
+			tl := historianTestLogger(historianSaved)
+			var readTables []string
+			db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+			calls := 0
+			db.(*lib.TestConnectClient).ColumnOrderFn = func(ctx context.Context, keyspace, table string) ([]string, error) {
+				calls++
+				if calls == 1 {
+					return historianLive, nil
+				}
+				return second()
+			}
+			db.(*lib.TestConnectClient).ScanSchemaHistoryFn = func(ctx context.Context, logger lib.DatabaseLogger, ps lib.PlanetScaleSource, table string, tc *psdbconnect.TableCursor, resume *lib.SchemaScanProgress) (lib.SchemaHistory, error) {
+				return lib.SchemaHistory{Verdict: lib.SchemaHistoryNoDDL, Complete: true}, nil
+			}
+			err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after"))
+			if !assert.Error(t, err) {
+				return
+			}
+			assert.Contains(t, err.Error(), "the next sync checks it again")
+			assert.Equal(t, 2, calls)
+			assert.Empty(t, readTables)
+			assert.Empty(t, tl.tasks)
+			assert.Equal(t, historianSaved, state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].SavedColumnOrder("-"))
+		})
+	}
+}
+
+// Without a scan the first shard is read right after its check: no second
+// read of the order.
+func TestColumnOrderNotReadAgainForTheFirstShardWithoutAScan(t *testing.T) {
+	psc := &lib.PlanetScaleSource{}
+	state := historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
+	tl := historianTestLogger(historianSaved)
+	var readTables []string
+	db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+	calls := 0
+	db.(*lib.TestConnectClient).ColumnOrderFn = func(ctx context.Context, keyspace, table string) ([]string, error) {
+		calls++
+		return historianSaved, nil
+	}
+	assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after")))
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, []string{"a_add_after/-"}, readTables)
+}
+
+// Thread r4792170423: Read stopped early and could not send its Warning
+// because Fivetran's output stream broke: the cursor is kept, but the sync
+// stops before the next table and sends no Task.
+func TestReadStoppedEarlyWithBrokenOutputStopsTheSync(t *testing.T) {
+	psc := &lib.PlanetScaleSource{}
+	state := historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
+	tl := historianTestLogger(historianSaved)
+	var readTables []string
+	db := lib.NewTestConnectClient(func(ctx context.Context, logger lib.DatabaseLogger, ps lib.PlanetScaleSource, tableName string, columns []string,
+		cur *psdbconnect.TableCursor, onResult lib.OnResult, onCursor lib.OnCursor, onUpdate lib.OnUpdate,
+	) (*lib.SerializedCursor, error) {
+		readTables = append(readTables, tableName+"/"+cur.Shard)
+		sc, _ := lib.TableCursorToSerializedCursor(cur)
+		return sc, fmt.Errorf("%w; sending the warning failed: %w", lib.ErrReadStoppedEarly, &OutputStreamError{Err: errors.New("stream closed")})
+	})
+	err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander"))
+	assert.Error(t, err)
+	assert.Len(t, readTables, 1, "no table is read after the output stream broke")
+	assert.Empty(t, tl.tasks)
+}
+
+// Thread r4792170478: "no tablet found" from a schema history scan that had
+// already streamed past its start is a tablet lost mid-scan, not expired
+// binary logs: a plain error, no suspected-expiration mark. Before any
+// progress it is still suspected binlog expiration.
+func TestSchemaScanTabletNotFoundAfterProgressIsNotSuspectedExpiration(t *testing.T) {
+	tabletErr := status.Error(codes.Unavailable, "failed to find a PRIMARY tablet for VStream in SalesDB/- within the zone1 cell(s): context has expired")
+	for name, tc := range map[string]struct {
+		progress  string
+		suspected bool
+	}{
+		"after progress":   {"MySQL56/old:1-15", false},
+		"without progress": {"MySQL56/old:1-10", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !lib.IsVStreamTabletNotFoundError(tabletErr, psdbconnect.TabletType_primary) {
+				t.Skip("error form not recognized as tablet not found")
+			}
+			psc := &lib.PlanetScaleSource{}
+			state := historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
+			tl := historianTestLogger(historianSaved)
+			var readTables []string
+			db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+			db.(*lib.TestConnectClient).ColumnOrderFn = func(ctx context.Context, keyspace, table string) ([]string, error) {
+				return historianLive, nil
+			}
+			db.(*lib.TestConnectClient).ScanSchemaHistoryFn = func(ctx context.Context, logger lib.DatabaseLogger, ps lib.PlanetScaleSource, table string, cur *psdbconnect.TableCursor, resume *lib.SchemaScanProgress) (lib.SchemaHistory, error) {
+				return lib.SchemaHistory{Progress: &lib.SchemaScanProgress{Position: tc.progress}}, tabletErr
+			}
+			err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after"))
+			assert.Error(t, err)
+			assert.Empty(t, readTables)
+			assert.Empty(t, tl.tasks)
+			marked := state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].Shards["-"].HasSuspectedBinlogExpiration()
+			assert.Equal(t, tc.suspected, marked)
+		})
 	}
 }

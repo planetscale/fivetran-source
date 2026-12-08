@@ -392,3 +392,82 @@ func TestPositionAtLeastGTIDSets(t *testing.T) {
 	_, err = PositionAtLeast("garbage", sp(20))
 	assert.Error(t, err)
 }
+
+// Thread r4792170343: column names alone can't tell an added column from a
+// renamed and re-added one, so the step-over also needs the statement to
+// show a plain addition.
+func TestStepOverDDLBlocker(t *testing.T) {
+	const vrp = "_vt_vrp_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_"
+	const hld = "_vt_hld_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_"
+	cutOver := "RENAME TABLE `t` TO `" + hld + "`, `" + vrp + "` TO `t`, `" + hld + "` TO `" + vrp + "`"
+	for name, tc := range map[string]struct {
+		ddl   string
+		allow bool
+	}{
+		"online ddl cut-over":                 {cutOver, true},
+		"direct add column":                   {"ALTER TABLE `t` ADD COLUMN `c` INT NULL", true},
+		"direct add columns":                  {"alter table t add column c int null, add column d varchar(10) null after id", true},
+		"rename and re-add":                   {"ALTER TABLE t RENAME COLUMN a TO b, ADD COLUMN a INT NULL", false},
+		"change column":                       {"ALTER TABLE t CHANGE COLUMN a b INT NULL", false},
+		"modify column":                       {"ALTER TABLE t MODIFY COLUMN a BIGINT NULL", false},
+		"drop column":                         {"ALTER TABLE t DROP COLUMN a, ADD COLUMN b INT NULL", false},
+		"alter of another table":              {"ALTER TABLE u ADD COLUMN c INT NULL", false},
+		"several statements":                  {"ALTER TABLE t ADD COLUMN c INT NULL; ALTER TABLE t RENAME COLUMN a TO b", false},
+		"unparseable":                         {"ALTER TABLE t ADD COLUMN", false},
+		"no statement":                        {"", false},
+		"rename table that is not a cut-over": {"RENAME TABLE `t_old` TO `t`", false},
+		"pt-osc style swap":                   {"RENAME TABLE `t` TO `_t_old`, `_t_new` TO `t`", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			why := StepOverDDLBlocker(tc.ddl, "t")
+			if tc.allow {
+				assert.Empty(t, why)
+			} else {
+				assert.NotEmpty(t, why)
+			}
+		})
+	}
+}
+
+// Thread r4792170134: a reduced stream checkpoints nothing, also not at the
+// stop position before it ends without the cut-over, and the refused read
+// hands back the cursor the reduced stream started from.
+func TestRead_TrackedStepOverReducedStreamDoesNotCheckpoint(t *testing.T) {
+	r := soRead(
+		t, soCtx(30), 25, soAll,
+		soErrStream(stepOverMissingColumn("added_col")),
+		&vstreamClientMock{responses: []*vtgatepb.VStreamResponse{
+			soEvents(soFields(soOldFields), soRows(soOldFields, soOldRow), soVGTID(25)),
+			soEvents(soVGTID(26)),
+		}},
+	)
+	assert.Error(t, r.err)
+	for _, c := range r.checkpoints {
+		assert.Equal(t, sp(10), c, "no checkpoint past the reduced stream's start")
+	}
+	assert.Equal(t, sp(10), r.cursor)
+}
+
+// A reduced stream that vtgate ends early stops the read (ErrReadStoppedEarly)
+// with the cursor the reduced stream started from, not where it got to.
+func TestRead_TrackedStepOverEarlyStopKeepsStartCursor(t *testing.T) {
+	r := soRead(
+		t, soCtx(30), 25, soAll,
+		soErrStream(stepOverMissingColumn("added_col")),
+		&vstreamClientMock{responses: []*vtgatepb.VStreamResponse{
+			soEvents(soFields(soOldFields), soRows(soOldFields, soOldRow), soVGTID(12)),
+		}},
+	)
+	assert.ErrorIs(t, r.err, ErrReadStoppedEarly)
+	assert.Empty(t, r.checkpoints)
+	assert.Equal(t, sp(10), r.cursor)
+}
+
+// Thread r4792170514: only @1, @2, ... in order are vttablet's positional
+// names; a real column named like `@id` is not.
+func TestVStreamFieldsArePositional(t *testing.T) {
+	assert.True(t, vstreamFieldsArePositional(sqltypes.MakeTestFields("@1|@2", "int64|int64")))
+	assert.False(t, vstreamFieldsArePositional(sqltypes.MakeTestFields("@id|@name", "int64|varchar")))
+	assert.False(t, vstreamFieldsArePositional(sqltypes.MakeTestFields("@2|@1", "int64|int64")))
+	assert.False(t, vstreamFieldsArePositional(nil))
+}

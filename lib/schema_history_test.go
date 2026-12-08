@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtgatepb "vitess.io/vitess/go/vt/proto/vtgate"
 	vtgateservicepb "vitess.io/vitess/go/vt/proto/vtgateservice"
 )
@@ -688,4 +689,54 @@ func TestScanSchemaHistoryKeepsCountingAfterUntracked(t *testing.T) {
 		assert.Equal(t, SchemaHistoryUntracked, got.Verdict)
 		assert.False(t, got.Complete)
 	})
+}
+
+// Thread r4792170195: with UseReplica the scan streams from a replica, but
+// its end is the primary's position, which contains every schema change a
+// column order read on any tablet of the shard reflects.
+func TestScanSchemaHistoryEndIsThePrimaryPosition(t *testing.T) {
+	var requests []*vtgatepb.VStreamRequest
+	mock := &vstreamConnectionMock{vstreamFn: func(ctx context.Context, in *vtgatepb.VStreamRequest, opts ...grpc.CallOption) (vtgateservicepb.Vitess_VStreamClient, error) {
+		requests = append(requests, in)
+		if in.Vgtid.ShardGtids[0].Gtid == "current" {
+			return &vstreamClientMock{responses: []*vtgatepb.VStreamResponse{shResp(shVGTID("-80", shStop))}}, nil
+		}
+		return &vstreamClientMock{responses: []*vtgatepb.VStreamResponse{
+			shResp(shVGTID("-80", shStop)),
+			shResp(shVGTID("-80", "MySQL56/a:1-21")),
+		}}, nil
+	}}
+	client := connectClient{vstreamClientFn: func(ctx context.Context, ps PlanetScaleSource) (vstreamClient, error) { return mock, nil }}
+	tc := &psdbconnect.TableCursor{Keyspace: shKeyspace, Shard: "-80", Position: shStart}
+	got, err := client.ScanSchemaHistory(context.Background(), &dbLogger{}, PlanetScaleSource{Database: shKeyspace, UseReplica: true}, "t", tc, nil)
+	assert.NoError(t, err)
+	assert.Equal(t, SchemaHistoryNoDDL, got.Verdict)
+	if assert.Len(t, requests, 2) {
+		assert.Equal(t, "current", requests[0].Vgtid.ShardGtids[0].Gtid)
+		assert.Equal(t, topodatapb.TabletType_PRIMARY, requests[0].TabletType, "the scan's end is read from the primary")
+		assert.Equal(t, topodatapb.TabletType_REPLICA, requests[1].TabletType, "the scan itself streams from a replica")
+	}
+}
+
+// Thread r4792170241: vttablet can send a VERSION event before its
+// transaction's VGTID. Progress saved between the two must not count that
+// VERSION: the resumed scan replays it and would otherwise resolve the next
+// pending DDL with it.
+func TestScanSchemaHistoryProgressOnlyAtVGTIDOrAfterDDL(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	first := []*vtgatepb.VStreamResponse{
+		shResp(shVGTID("-", "MySQL56/a:1-11"), shDDL(shDDLTime)),
+		shResp(shVGTID("-", "MySQL56/a:1-12"), shDDL(shDDLTime+1)),
+		// The first DDL's VERSION, its VGTID not sent yet when the scan times out.
+		shResp(shVersion(shDDLTime + 2)),
+	}
+	got, err := scanSchemaHistoryStream(ctx, shRecv(ctx, first...), shKeyspace, "-", shStop, shTimings(time.Unix(shDDLTime, 0)), nil)
+	assert.ErrorIs(t, err, ErrSchemaHistoryScanTimeout)
+	if assert.NotNil(t, got.Progress) {
+		assert.Equal(t, "MySQL56/a:1-12", got.Progress.Position)
+		assert.Equal(t, []int64{shDDLTime, shDDLTime + 1}, got.Progress.PendingDDLs)
+		assert.False(t, got.Progress.Tracked)
+		assert.Equal(t, 2, got.Progress.DDLs)
+	}
 }
