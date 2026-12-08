@@ -7,6 +7,12 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      e2e_tracker_off:
+        description: Also run the e2e matrix on the keyspaces with the schema tracker off
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -99,24 +105,57 @@ jobs:
 
   # End-to-end schema change matrix (make test-e2e): every schema change is a
   # deploy request into a PlanetScale database, so a run takes about an hour
-  # per keyspace. It runs on pushes to main and on pull requests labeled "e2e".
+  # per keyspace.
+  #
+  # The keyspace with the schema tracker on (the path where the connector
+  # carries on after a schema change) runs on pushes to main, on pull requests
+  # labeled "e2e", and when the workflow is started by hand. The two keyspaces
+  # with the tracker off (where the connector asks for the tracker and a
+  # re-sync) only run when asked for: the "e2e-tracker-off" label on a pull
+  # request, or the checkbox when starting the workflow by hand.
   #
   # It has no static secrets: planetscale/auth-action exchanges the job's
   # GitHub OIDC token for a short-lived PlanetScale service token, and the
-  # test creates its own branch password with it. The job is skipped until the
-  # repository variables E2E_PS_ORG, E2E_PS_OIDC_TRUST and E2E_PS_DATABASE are
-  # set. The database needs a production branch (E2E_PS_BRANCH, default main)
-  # with safe migrations on and three keyspaces: <database> (unsharded),
+  # test creates its own branch password with it. The jobs are skipped until
+  # the repository variables E2E_PS_ORG, E2E_PS_OIDC_TRUST and E2E_PS_DATABASE
+  # are set. The database needs a production branch (E2E_PS_BRANCH, default
+  # main) with safe migrations on and three keyspaces: <database> (unsharded),
   # <database>_sharded, and <database>_tracked (sharded, with the vttablet
   # parameter track_schema_versions on).
-  e2e-tests:
-    name: E2E (${{ matrix.name }})
+  e2e-plan:
+    name: E2E plan
     runs-on: ubuntu-latest
     if: >-
       vars.E2E_PS_OIDC_TRUST != '' &&
       (github.event_name == 'push' ||
+       github.event_name == 'workflow_dispatch' ||
        (github.event.pull_request.head.repo.full_name == github.repository &&
-        contains(github.event.pull_request.labels.*.name, 'e2e')))
+        (contains(github.event.pull_request.labels.*.name, 'e2e') ||
+         contains(github.event.pull_request.labels.*.name, 'e2e-tracker-off'))))
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          TRACKER_ON: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'e2e') }}
+          TRACKER_OFF: ${{ (github.event_name == 'workflow_dispatch' && inputs.e2e_tracker_off) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'e2e-tracker-off')) }}
+        run: |
+          entries=()
+          if [ "$TRACKER_ON" = "true" ]; then
+            entries+=('{"name":"sharded, tracker on","keyspace_suffix":"_tracked","tracker":"on"}')
+          fi
+          if [ "$TRACKER_OFF" = "true" ]; then
+            entries+=('{"name":"unsharded, tracker off","keyspace_suffix":"","tracker":"off"}')
+            entries+=('{"name":"sharded, tracker off","keyspace_suffix":"_sharded","tracker":"off"}')
+          fi
+          matrix="{\"include\":[$(IFS=,; echo "${entries[*]}")]}"
+          echo "$matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  e2e-tests:
+    name: E2E (${{ matrix.name }})
+    needs: e2e-plan
+    runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
       contents: read
@@ -128,17 +167,7 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 1
-      matrix:
-        include:
-          - name: unsharded, tracker off
-            keyspace_suffix: ""
-            tracker: "off"
-          - name: sharded, tracker off
-            keyspace_suffix: "_sharded"
-            tracker: "off"
-          - name: sharded, tracker on
-            keyspace_suffix: "_tracked"
-            tracker: "on"
+      matrix: ${{ fromJSON(needs.e2e-plan.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10

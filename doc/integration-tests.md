@@ -153,18 +153,27 @@ Schema changes are applied in one of two ways:
   make test-e2e
   ```
 
-The tables have the `fs_e2e_` prefix and are dropped when the test ends. If a
+The tables have the `fs_e2e_` prefix and are dropped when the test ends, except
+`fs_e2e_placeholder`: with deploy requests it stays, because a deploy request
+that would leave the database without any table is rejected. If a
 run is interrupted, drop leftover `fs_e2e_%` tables (and, in a sharded
 keyspace, their VSchema entries and the `fs_e2e_hash` vindex) and delete
 leftover `fs-e2e-` dev branches.
 
 ### In CI
 
-The `E2E` jobs in `.github/workflows/ci.yml` run the matrix on pushes to `main`
-and on pull requests with the `e2e` label, for three keyspaces of one database:
-`<database>` (unsharded), `<database>_sharded`, and `<database>_tracked`
-(sharded, with `track_schema_versions` on). They run one at a time, because
-deploy requests queue per database.
+The `E2E` jobs in `.github/workflows/ci.yml` run the matrix against three
+keyspaces of one database, one at a time, because deploy requests queue per
+database:
+
+| keyspace | runs |
+|---|---|
+| `<database>_tracked` (sharded, `track_schema_versions` on) | pushes to `main`, pull requests with the `e2e` label, and when the workflow is started by hand |
+| `<database>` (unsharded) and `<database>_sharded`, both with the tracker off | only on request: pull requests with the `e2e-tracker-off` label, or the checkbox when starting the workflow by hand |
+
+The tracked keyspace is the one where the connector carries on after a schema
+change. With the tracker off it asks for the tracker and a re-sync, which
+changes less often and takes two more hours to run.
 
 The jobs use no stored secrets. `planetscale/auth-action` exchanges the job's
 GitHub OIDC token for a short-lived PlanetScale service token, and the test

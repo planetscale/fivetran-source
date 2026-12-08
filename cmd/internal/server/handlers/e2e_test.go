@@ -637,13 +637,19 @@ func (s *e2eSchemaChanger) sharded() bool { return len(s.shards) > 1 }
 func (s *e2eSchemaChanger) createTables(t *testing.T, tables []string) {
 	t.Helper()
 	if s.deploys != nil {
-		stmts := make([]string, len(tables))
-		for i, table := range tables {
-			stmts[i] = fmt.Sprintf(e2eCreateTable, quoteIdent(table))
+		// The placeholder table stays after the run: a deploy request that
+		// would leave the database without any table is rejected ("refusing
+		// to apply an empty schema"), which is what the cleanup would do in
+		// a database that has nothing but this test's tables.
+		stmts := []string{"create table if not exists " + quoteIdent(e2ePlaceholderTable) + " (id bigint not null primary key)"}
+		for _, table := range tables {
+			stmts = append(stmts, fmt.Sprintf(e2eCreateTable, quoteIdent(table)))
 		}
 		var edit func(map[string]any)
 		if s.sharded() {
-			edit = func(vschema map[string]any) { e2eVSchemaAdd(vschema, tables) }
+			edit = func(vschema map[string]any) {
+				e2eVSchemaAdd(vschema, append([]string{e2ePlaceholderTable}, tables...))
+			}
 		}
 		if err := s.deploys.deploy(t, "setup", strings.Join(stmts, ";\n"), s.keyspace, edit); err != nil {
 			t.Fatalf("setup deploy request: %v", err)
@@ -871,9 +877,19 @@ func (d *e2eDeploys) deploy(t *testing.T, name, stmt, keyspace string, editVSche
 		return err
 	}
 	defer func() {
-		if _, err := d.pscale(context.Background(), "", "branch", "delete", d.database, br, "--force"); err != nil {
-			t.Logf("delete branch %s: %v", br, err)
+		// Right after the cut-over (and after skip-revert) the deployment is
+		// still closing, and the branch can't be deleted until it has.
+		var err error
+		for attempt := 0; attempt < 30; attempt++ {
+			if _, err = d.pscale(context.Background(), "", "branch", "delete", d.database, br, "--force"); err == nil {
+				return
+			}
+			if !strings.Contains(err.Error(), "deployment is in progress") {
+				break
+			}
+			time.Sleep(10 * time.Second)
 		}
+		t.Errorf("delete branch %s: %v (delete it by hand)", br, err)
 	}()
 	if _, err := d.pscale(ctx, fmt.Sprintf("USE %s;\n%s;\n", quoteIdent(keyspace), stmt), "shell", d.database, br); err != nil {
 		return err
@@ -1036,6 +1052,10 @@ func e2eSnapshotBusy(msg string) bool {
 	msg = strings.ToLower(msg)
 	return strings.Contains(msg, "snapshot is in progress") || strings.Contains(msg, "schema_refreshing") || strings.Contains(msg, "schema refreshing")
 }
+
+// e2ePlaceholderTable is created by the setup deploy request and never
+// dropped, so the cleanup deploy request can't leave the database empty.
+const e2ePlaceholderTable = "fs_e2e_placeholder"
 
 func e2eVSchemaAdd(vschema map[string]any, tables []string) {
 	vindexes, _ := vschema["vindexes"].(map[string]any)
