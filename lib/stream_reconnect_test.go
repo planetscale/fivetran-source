@@ -282,7 +282,8 @@ func reconnectLogs(log []string) []string {
 func TestRead_ReconnectsAfterATransientErrorFromTheLastPosition(t *testing.T) {
 	clock := withStreamReconnect(t, time.Minute)
 	transportClosing := status.Error(codes.Unavailable, errTransportClosing)
-	r := rcRead(t, context.Background(), spCursor(10), 20, nil,
+	r := rcRead(
+		t, context.Background(), spCursor(10), 20, nil,
 		rcStream(transportClosing, soEvents(soFields(soOldFields), rcRow(1), soVGTID(12))),
 		rcStream(nil, soEvents(soFields(soOldFields), rcRow(2), soVGTID(20)), soEvents(soVGTID(21))),
 	)
@@ -303,7 +304,8 @@ func TestRead_ReconnectsAfterATransientErrorFromTheLastPosition(t *testing.T) {
 func TestRead_ReconnectsWhileTheTabletRestarts(t *testing.T) {
 	clock := withStreamReconnect(t, time.Minute)
 	shuttingDown := status.Error(codeClusterEvent, errTabletShuttingDown)
-	r := rcRead(t, context.Background(), spCursor(10), 20, nil,
+	r := rcRead(
+		t, context.Background(), spCursor(10), 20, nil,
 		rcStream(shuttingDown, soEvents(soVGTID(12))),
 		soErrStream(shuttingDown),
 		rcStream(nil, soEvents(soVGTID(20)), soEvents(soVGTID(21))),
@@ -316,7 +318,8 @@ func TestRead_ReconnectsWhileTheTabletRestarts(t *testing.T) {
 
 func TestRead_ReconnectsWhenVtgateEndsTheStreamEarly(t *testing.T) {
 	clock := withStreamReconnect(t, time.Minute)
-	r := rcRead(t, context.Background(), spCursor(10), 20, nil,
+	r := rcRead(
+		t, context.Background(), spCursor(10), 20, nil,
 		rcStream(nil, soEvents(soVGTID(13))), // clean EOF before the stop position
 		rcStream(nil, soEvents(soVGTID(20)), soEvents(soVGTID(21))),
 	)
@@ -328,7 +331,8 @@ func TestRead_ReconnectsWhenVtgateEndsTheStreamEarly(t *testing.T) {
 
 func TestRead_ReconnectsAfterATransientPositionCheckError(t *testing.T) {
 	clock := withStreamReconnect(t, time.Minute)
-	r := rcRead(t, context.Background(), spCursor(10), 20,
+	r := rcRead(
+		t, context.Background(), spCursor(10), 20,
 		func(n int) error {
 			if n <= 2 {
 				return status.Error(codes.Unavailable, errVtgateRestarting)
@@ -377,7 +381,8 @@ func TestRead_ReconnectBudgetExhaustedFailsAsBefore(t *testing.T) {
 func TestRead_ReconnectBudgetResetsAfterProgress(t *testing.T) {
 	clock := withStreamReconnect(t, 10*time.Second)
 	unavailable := status.Error(codes.Unavailable, errTransportClosing)
-	r := rcRead(t, context.Background(), spCursor(10), 20, nil,
+	r := rcRead(
+		t, context.Background(), spCursor(10), 20, nil,
 		soErrStream(unavailable),                     // 1s
 		soErrStream(unavailable),                     // 2s
 		rcStream(unavailable, soEvents(soVGTID(12))), // progress: 1s again
@@ -451,7 +456,8 @@ func TestRead_ContextCancelledDuringReconnectBackoff(t *testing.T) {
 		cancel()
 		return nil
 	}
-	r := rcRead(t, ctx, spCursor(10), 20, nil,
+	r := rcRead(
+		t, ctx, spCursor(10), 20, nil,
 		rcStream(status.Error(codes.Unavailable, errTransportClosing), soEvents(soVGTID(12))),
 	)
 	assert.ErrorIs(t, r.err, context.Canceled)
@@ -464,7 +470,8 @@ func TestRead_ContextCancelledDuringReconnectBackoff(t *testing.T) {
 func TestRead_NoReconnectOnceTheSyncIsCancelled(t *testing.T) {
 	clock := withStreamReconnect(t, time.Minute)
 	ctx, cancel := context.WithCancel(context.Background())
-	r := rcRead(t, ctx, spCursor(10), 20, nil,
+	r := rcRead(
+		t, ctx, spCursor(10), 20, nil,
 		&vstreamClientMock{recvFn: func() (*vtgatepb.VStreamResponse, error) {
 			cancel()
 			return nil, status.Error(codes.Unavailable, errTransportClosing)
@@ -478,10 +485,12 @@ func TestRead_NoReconnectOnceTheSyncIsCancelled(t *testing.T) {
 func TestRead_ReconnectResumesTheCopyWithItsLastKnownPK(t *testing.T) {
 	clock := withStreamReconnect(t, time.Minute)
 	fresh := &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test"}
-	r := rcRead(t, context.Background(), fresh, 20, nil,
+	r := rcRead(
+		t, context.Background(), fresh, 20, nil,
 		rcStream(status.Error(codes.Unavailable, errTransportClosing),
 			soEvents(soFields(soOldFields), rcRow(1), rcRow(2), rcCopyVGTID(15, "2"))),
-		rcStream(nil,
+		rcStream(
+			nil,
 			soEvents(soFields(soOldFields), rcRow(3), rcCopyVGTID(15, "3")),
 			soEvents(rcCopyVGTID(15, "")), // vtgate: the copy is done
 			soEvents(&binlogdatapb.VEvent{Type: binlogdatapb.VEventType_COPY_COMPLETED}),
@@ -500,11 +509,13 @@ func TestRead_ReconnectResumesTheCopyWithItsLastKnownPK(t *testing.T) {
 func TestRead_ReconnectNeverResumesAFreshCopyAsABinlogStream(t *testing.T) {
 	clock := withStreamReconnect(t, time.Minute)
 	fresh := &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test"}
-	r := rcRead(t, context.Background(), fresh, 20, nil,
+	r := rcRead(
+		t, context.Background(), fresh, 20, nil,
 		// vttablet sends the copy's snapshot GTID before the first rows.
 		rcStream(status.Error(codes.Unavailable, errTransportClosing),
 			soEvents(rcCopyVGTID(15, ""), soFields(soOldFields))),
-		rcStream(nil,
+		rcStream(
+			nil,
 			soEvents(rcCopyVGTID(15, ""), soFields(soOldFields), rcRow(1), rcCopyVGTID(15, "1")),
 			soEvents(rcCopyVGTID(15, "")),
 			soEvents(&binlogdatapb.VEvent{Type: binlogdatapb.VEventType_COPY_COMPLETED}),
@@ -522,7 +533,8 @@ func TestRead_TabletPickerTimeoutIsRetriedThenSuspected(t *testing.T) {
 	picker := status.Error(codes.Canceled, strings.Replace(vstreamReplicaNotFoundErrorMessage, "REPLICA", "PRIMARY", 1))
 	t.Run("the tablets come back", func(t *testing.T) {
 		clock := withStreamReconnect(t, time.Minute)
-		r := rcRead(t, context.Background(), spCursor(10), 20, nil,
+		r := rcRead(
+			t, context.Background(), spCursor(10), 20, nil,
 			soErrStream(picker),
 			soErrStream(picker),
 			rcStream(nil, soEvents(soVGTID(20)), soEvents(soVGTID(21))),
