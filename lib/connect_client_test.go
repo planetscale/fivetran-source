@@ -336,6 +336,8 @@ func TestRead_CanReturnNewCursorIfNewFound(t *testing.T) {
 // position keeps the cursor it reached, but Read reports that it stopped
 // early instead of a completed read.
 func TestRead_StreamEndedBeforeStopPositionIsNotComplete(t *testing.T) {
+	// With the reconnect budget used up (stream_reconnect_test.go has the reconnects).
+	withoutReconnects(t)
 	dbl := &dbLogger{}
 	ped := connectClient{}
 	tc := &psdbconnect.TableCursor{Shard: "-", Position: "THIS_IS_A_SHARD_GTID", Keyspace: "connect-test"}
@@ -417,6 +419,8 @@ func TestRead_ReturnsVStreamSchemaIncompatibilityErrors(t *testing.T) {
 }
 
 func TestRead_ReturnsGenericNonTimeoutErrors(t *testing.T) {
+	// With the reconnect budget used up (stream_reconnect_test.go has the reconnects).
+	withoutReconnects(t)
 	dbl := &dbLogger{}
 	ped := connectClient{}
 	tc := &psdbconnect.TableCursor{
@@ -1628,6 +1632,8 @@ func peekReturns(position string) func(*psdbconnect.SyncRequest) (psdbconnect.Co
 }
 
 func TestRead_TabletNotFoundAfterSuccessfulPeekIsSuspectedBinlogExpiration(t *testing.T) {
+	// With the reconnect budget used up (stream_reconnect_test.go has the reconnects).
+	withoutReconnects(t)
 	sc, cc, err := readWithPeekAndSync(t, PlanetScaleSource{Database: "connect-test", UseReplica: true},
 		peekReturns("NEW_GTID"),
 		func(*psdbconnect.SyncRequest) (psdbconnect.Connect_SyncClient, error) {
@@ -1652,6 +1658,8 @@ func TestRead_TabletNotFoundAfterSuccessfulPeekIsSuspectedBinlogExpiration(t *te
 }
 
 func TestRead_TabletNotFoundDuringPeekIsNotSuspectedBinlogExpiration(t *testing.T) {
+	// The position check is retried (a transient error), then fails as before.
+	clock := withStreamReconnect(t, time.Minute)
 	_, _, err := readWithPeekAndSync(t, PlanetScaleSource{Database: "connect-test", UseReplica: true},
 		func(*psdbconnect.SyncRequest) (psdbconnect.Connect_SyncClient, error) {
 			return nil, status.Error(codes.Canceled, vstreamReplicaNotFoundErrorMessage)
@@ -1663,6 +1671,7 @@ func TestRead_TabletNotFoundDuringPeekIsNotSuspectedBinlogExpiration(t *testing.
 	assert.ErrorContains(t, err, "Unable to get latest cursor position")
 	var suspected *SuspectedBinlogExpirationError
 	assert.False(t, errors.As(err, &suspected))
+	assert.NotEmpty(t, clock.sleeps)
 }
 
 type testGRPCError struct{ code codes.Code }
