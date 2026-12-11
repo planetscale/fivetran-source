@@ -76,13 +76,20 @@ type soResult struct {
 
 func soRead(t *testing.T, ctx context.Context, stop int, columns []string, streams ...*vstreamClientMock) soResult {
 	t.Helper()
+	return soReadStops(t, ctx, func() int { return stop }, columns, streams...)
+}
+
+// soReadStops is soRead with the current position asked from stop each time
+// Read looks it up.
+func soReadStops(t *testing.T, ctx context.Context, stop func() int, columns []string, streams ...*vstreamClientMock) soResult {
+	t.Helper()
 	var r soResult
 	ped := connectClient{}
 	vc := &vstreamConnectionMock{
 		vstreamFn: func(ctx context.Context, in *vtgatepb.VStreamRequest, opts ...grpc.CallOption) (vtgateservicepb.Vitess_VStreamClient, error) {
 			gtid := in.Vgtid.ShardGtids[0].Gtid
 			if gtid == "current" {
-				return &vstreamClientMock{responses: []*vtgatepb.VStreamResponse{soEvents(soVGTID(stop))}}, nil
+				return &vstreamClientMock{responses: []*vtgatepb.VStreamResponse{soEvents(soVGTID(stop()))}}, nil
 			}
 			r.filters = append(r.filters, in.Filter.Rules[0].Filter)
 			r.starts = append(r.starts, gtid)
@@ -529,6 +536,40 @@ func TestRead_TrackedStepOverEarlyStopKeepsStartCursor(t *testing.T) {
 		}},
 	)
 	assert.ErrorIs(t, r.err, ErrReadStoppedEarly)
+	assert.Empty(t, r.checkpoints)
+	assert.Equal(t, sp(10), r.cursor)
+}
+
+// A reduced stream that times out after some progress goes round Read's loop
+// again. If the current position is then the cursor's own (with UseReplica
+// it can come from a replica that is behind), Read has "no new rows" while
+// still leaving the column out: that is a refused step-over (re-sync Task)
+// with the cursor the reduced stream started from, not a finished read.
+func TestRead_TrackedStepOverRefusedWhenNoNewRowsInReducedStream(t *testing.T) {
+	stops := []int{25, 12}
+	stop := func() int {
+		next := stops[0]
+		if len(stops) > 1 {
+			stops = stops[1:]
+		}
+		return next
+	}
+	sent := false
+	r := soReadStops(
+		t, soCtx(30), stop, soAll,
+		soErrStream(stepOverMissingColumn("added_col")),
+		&vstreamClientMock{recvFn: func() (*vtgatepb.VStreamResponse, error) {
+			if !sent {
+				sent = true
+				return soEvents(soFields(soOldFields), soRows(soOldFields, soOldRow), soVGTID(12)), nil
+			}
+			return nil, status.Error(codes.DeadlineExceeded, "server deadline")
+		}},
+	)
+	assert.Error(t, r.err)
+	assert.True(t, IsVStreamSchemaIncompatibilityError(r.err), r.err)
+	assert.NotErrorIs(t, r.err, ErrReadStoppedEarly)
+	assert.Equal(t, []string{soFull, soReduced}, r.filters)
 	assert.Empty(t, r.checkpoints)
 	assert.Equal(t, sp(10), r.cursor)
 }

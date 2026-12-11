@@ -2475,6 +2475,84 @@ func TestTrackedStepOverPerShard(t *testing.T) {
 	})
 }
 
+// Thread r4792170081: once a scan has saved an untracked finding on a shard's
+// cursor, reverting the schema change (so that the orders match again) does
+// not make the events in between readable: the shard stays blocked, with the
+// Task, until the cursor is reset.
+func TestUntrackedFindingKeepsTheShardBlockedAfterARevert(t *testing.T) {
+	psc := &lib.PlanetScaleSource{}
+	state := historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
+	finding := &lib.SchemaScanProgress{Position: "MySQL56/old:1-20", Untracked: true, DDL: "RENAME TABLE `a_add_after` TO ...", DDLs: 1}
+	state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].Shards["-"].SchemaScan = finding
+	// The live order is the saved one again.
+	tl := historianTestLogger(historianSaved)
+	var readTables []string
+	var resumed []*lib.SchemaScanProgress
+	db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+	db.(*lib.TestConnectClient).ScanSchemaHistoryFn = func(ctx context.Context, logger lib.DatabaseLogger, ps lib.PlanetScaleSource, tableName string, tc *psdbconnect.TableCursor, resume *lib.SchemaScanProgress) (lib.SchemaHistory, error) {
+		resumed = append(resumed, resume)
+		return lib.SchemaHistory{Verdict: lib.SchemaHistoryUntracked, DDL: resume.DDL, DDLCount: 2, Complete: true, Progress: resume}, nil
+	}
+	assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
+	// The scan resumed from the finding, and the table was not read.
+	assert.Equal(t, []*lib.SchemaScanProgress{finding}, resumed)
+	assert.Equal(t, []string{"b_bystander/-"}, readTables)
+	if assert.Len(t, tl.tasks, 1) {
+		assert.Contains(t, tl.tasks[0], "track_schema_versions")
+		assert.Contains(t, tl.tasks[0], `"a_add_after"`)
+	}
+	assert.Equal(t, "MySQL56/old:1-10", lastPosition(t, tl.states, "SalesDB:a_add_after", "-"))
+
+	// Without a finding on the cursor, matching orders need no scan.
+	state = historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
+	tl, readTables, resumed = historianTestLogger(historianSaved), nil, nil
+	assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
+	assert.Empty(t, resumed)
+	assert.Empty(t, tl.tasks)
+	assert.Equal(t, []string{"a_add_after/-", "b_bystander/-"}, readTables)
+}
+
+// The exception to it: an unselected column added at the end without the
+// tracker is accepted, and its untracked finding must not stay on the cursor.
+// With a read that leaves the cursor where it is, the next sync finds the
+// saved order caught up and reads the table; with the finding still there it
+// would raise the Task.
+func TestAcceptedUntrackedAppendClearsTheFinding(t *testing.T) {
+	appended := []string{"id", "a", "b", "c", "d"}
+	psc := &lib.PlanetScaleSource{}
+	state := historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
+	var readTables []string
+	// The read is complete but returns no new cursor, so the shard keeps the
+	// cursor (and whatever the scan saved on it).
+	db := lib.NewTestConnectClient(func(ctx context.Context, logger lib.DatabaseLogger, ps lib.PlanetScaleSource, tableName string, columns []string,
+		cur *psdbconnect.TableCursor, onResult lib.OnResult, onCursor lib.OnCursor, onUpdate lib.OnUpdate,
+	) (*lib.SerializedCursor, error) {
+		readTables = append(readTables, tableName+"/"+cur.Shard)
+		return nil, nil
+	})
+	scans := 0
+	db.(*lib.TestConnectClient).ScanSchemaHistoryFn = func(ctx context.Context, logger lib.DatabaseLogger, ps lib.PlanetScaleSource, tableName string, tc *psdbconnect.TableCursor, resume *lib.SchemaScanProgress) (lib.SchemaHistory, error) {
+		scans++
+		h := untrackedOneDDL
+		h.Progress = &lib.SchemaScanProgress{Position: "MySQL56/old:1-20", Untracked: true, DDL: h.DDL, DDLs: 1}
+		return h, nil
+	}
+	tl := historianTestLogger(appended)
+	assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
+	assert.Empty(t, tl.tasks)
+	assert.Equal(t, 1, scans)
+	stream := state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"]
+	assert.Nil(t, stream.Shards["-"].SchemaScan)
+	assert.Equal(t, appended, stream.SavedColumnOrder("-"))
+
+	// Next sync, same cursor: the saved order has caught up.
+	tl, readTables = historianTestLogger(appended), nil
+	assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
+	assert.Empty(t, tl.tasks)
+	assert.Equal(t, 1, scans)
+	assert.Equal(t, []string{"a_add_after/-", "b_bystander/-"}, readTables)
+}
+
 // boundedTestClient adds lib.PrimaryPositionReader to the test client.
 type boundedTestClient struct {
 	*lib.TestConnectClient

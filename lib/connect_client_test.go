@@ -856,6 +856,54 @@ func TestRead_ReturnsLastKnownPKCursorAfterMaxNoProgressTimeout(t *testing.T) {
 	assert.Equal(t, 2, cc.syncFnInvokedCount)
 }
 
+// warningFailingLogger is a logger whose SendWarningAlert fails, like a
+// serializer whose output stream to Fivetran broke.
+type warningFailingLogger struct {
+	*dbLogger
+	err error
+}
+
+func (l warningFailingLogger) SendWarningAlert(string) error { return l.err }
+
+// Thread r4792170423: when Read gives up after repeated timeouts and cannot
+// send its Warning either, the caller gets both: ErrReadStoppedEarly (keep
+// the cursor) and the send failure (stop the sync).
+func TestRead_StoppedEarlyReportsFailedWarning(t *testing.T) {
+	originalMaxTimeouts := maxConsecutiveSyncTimeouts
+	maxConsecutiveSyncTimeouts = 1
+	t.Cleanup(func() {
+		maxConsecutiveSyncTimeouts = originalMaxTimeouts
+	})
+
+	sendErr := errors.New("output stream closed")
+	ped := connectClient{}
+	mysqlClient := NewTestMysqlClient(func(ctx context.Context, keyspaceName string, tableName string) ([]MysqlColumn, error) {
+		return []MysqlColumn{{Name: "id", Type: "bigint", IsPrimaryKey: true}}, nil
+	})
+	ped.Mysql = &mysqlClient
+	copyCursor := &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test", LastKnownPk: testLastKnownPK("42")}
+	cc := clientConnectionMock{
+		syncFn: func(ctx context.Context, in *psdbconnect.SyncRequest, opts ...grpc.CallOption) (psdbconnect.Connect_SyncClient, error) {
+			if in.Cursor.Position == "current" {
+				return &connectSyncClientMock{syncResponses: []*psdbconnect.SyncResponse{{
+					Cursor: &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test", Position: "STOP_GTID"},
+				}}}, nil
+			}
+			return &connectSyncClientMock{recvFn: func() (*psdbconnect.SyncResponse, error) {
+				return nil, status.Error(codes.DeadlineExceeded, "server deadline")
+			}}, nil
+		},
+	}
+	ped.clientFn = func(ctx context.Context, ps PlanetScaleSource) (psdbconnect.ConnectClient, error) {
+		return &cc, nil
+	}
+
+	sc, err := ped.Read(context.Background(), warningFailingLogger{&dbLogger{}, sendErr}, PlanetScaleSource{Database: "connect-test"}, "customers", []string{"id"}, copyCursor, nil, nil, nil)
+	assert.ErrorIs(t, err, ErrReadStoppedEarly)
+	assert.ErrorIs(t, err, sendErr)
+	assert.NotNil(t, sc)
+}
+
 func TestRead_DoesNotStopAfterProgressingTimeoutWindows(t *testing.T) {
 	originalMaxTimeouts := maxConsecutiveSyncTimeouts
 	maxConsecutiveSyncTimeouts = 3
