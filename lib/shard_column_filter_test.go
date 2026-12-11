@@ -73,3 +73,22 @@ func TestFilterColumnsByOrder(t *testing.T) {
 	assert.Equal(t, []string{"Name", "id"}, filterColumnsByOrder([]string{"Name", "gone", "id"}, []string{"id", "name", "x"}))
 	assert.Equal(t, []string{}, filterColumnsByOrder([]string{"a"}, nil))
 }
+
+// The column order check reads the shard's order from the primary, also with
+// UseReplica: an order from a replica that is behind the one the VStream
+// runs on would let a reorder pass unseen.
+func TestShardColumnOrderReadFromThePrimary(t *testing.T) {
+	for _, useReplica := range []bool{false, true} {
+		var asked []psdbconnect.TabletType
+		var mysqlClient MysqlClient = TestMysqlClient{
+			GetShardTableColumnOrderFn: func(ctx context.Context, keyspaceName, shard, tableName string, tabletType psdbconnect.TabletType) ([]string, error) {
+				asked = append(asked, tabletType)
+				return []string{"id", "a"}, nil
+			},
+		}
+		order, err := connectClient{Mysql: &mysqlClient}.ShardColumnOrder(context.Background(), PlanetScaleSource{UseReplica: useReplica}, "ks", "-80", "t")
+		assert.NoError(t, err)
+		assert.Equal(t, []string{"id", "a"}, order)
+		assert.Equal(t, []psdbconnect.TabletType{psdbconnect.TabletType_primary}, asked)
+	}
+}

@@ -94,6 +94,9 @@ type e2eCase struct {
 	// trackerOff and trackerOn are the expected outcomes without and with
 	// track_schema_versions on the keyspace.
 	trackerOff, trackerOn e2eOutcome
+	// directOnly cases need direct Online DDL (no deploy requests, so a
+	// branch with safe migrations off); they are left out otherwise.
+	directOnly bool
 }
 
 var e2eBaseColumns = []string{"id", "label", "a", "b", "c"}
@@ -104,6 +107,7 @@ const e2eCreateTable = "create table %s (id bigint not null, label varchar(50) n
 var e2eColumnBase = map[string]int{
 	"a": 1000, "b": 2000, "c": 3000,
 	"newcol": 9000, "newcol1": 9100, "newcol2": 9200, "nn_col": 9300,
+	"c_renamed": 9400,
 }
 
 var e2eCases = []e2eCase{
@@ -122,16 +126,31 @@ var e2eCases = []e2eCase{
 		trackerOff: e2eTrackerTask, trackerOn: e2eResyncTask,
 	},
 	{
+		// A new column is only stepped over at the end of the table: here
+		// vttablet's error for the selected new column gives the re-sync Task.
 		name:       "add_after",
 		steps:      []e2eStep{{"alter table %s add column newcol int null after a", []string{"id", "label", "a", "newcol", "b", "c"}}},
 		newColumns: []string{"newcol"},
-		trackerOff: e2eTrackerTask, trackerOn: e2eSynced,
+		trackerOff: e2eTrackerTask, trackerOn: e2eResyncTask,
 	},
 	{
 		name:       "add_first",
 		steps:      []e2eStep{{"alter table %s add column newcol int null first", []string{"newcol", "id", "label", "a", "b", "c"}}},
 		newColumns: []string{"newcol"},
-		trackerOff: e2eTrackerTask, trackerOn: e2eSynced,
+		trackerOff: e2eTrackerTask, trackerOn: e2eResyncTask,
+	},
+	{
+		// A rename plus a new column under the old name, in one ALTER run as
+		// Online DDL outside a deploy request (a deploy request can't express
+		// it): the old values of c move to c_renamed. The renamed column ends
+		// up last and the cut-over looks like any other, so by names and
+		// positions it is a column added at the end: only the migration's
+		// statement shows the rename, and has to refuse the step-over.
+		name:       "rename_readd",
+		directOnly: true,
+		steps:      []e2eStep{{"alter table %s change column c c_renamed int null, add column c int null after b", []string{"id", "label", "a", "b", "c", "c_renamed"}}},
+		newColumns: []string{"c_renamed"},
+		trackerOff: e2eTrackerTask, trackerOn: e2eResyncTask,
 	},
 	{
 		// Same types on both sides of the move: without a check the old
@@ -195,6 +214,14 @@ func TestE2ESchemaChanges(t *testing.T) {
 	}
 	trackerOn := e2eTrackerOn(t)
 	cases := e2eSelectedCases(t)
+	if deploys != nil {
+		cases = slices.DeleteFunc(cases, func(c e2eCase) bool {
+			if c.directOnly {
+				t.Logf("case %s needs direct Online DDL; left out with deploy requests", c.name)
+			}
+			return c.directOnly
+		})
+	}
 	ctx := context.Background()
 
 	mysqlClient, err := lib.NewMySQL(&psc)

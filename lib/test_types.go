@@ -107,6 +107,7 @@ type (
 	GetKeyspaceTableColumnsFunc  func(ctx context.Context, keyspaceName string, tableName string) ([]MysqlColumn, error)
 	GetShardTableColumnOrderFunc func(ctx context.Context, keyspaceName, shard, tableName string, tabletType psdbconnect.TabletType) ([]string, error)
 	GetShardTableColumnsFunc     func(ctx context.Context, keyspaceName, shard, tableName string, tabletType psdbconnect.TabletType) ([]ColumnDetail, error)
+	GetShardMigrationFunc        func(ctx context.Context, keyspaceName, shard, uuid string) (*OnlineDDLMigration, error)
 	TestMysqlClient              struct {
 		BuildSchemaFn              BuildSchemaFunc
 		PingContextFn              PingContextFunc
@@ -114,6 +115,7 @@ type (
 		GetKeyspaceTableColumnsFn  GetKeyspaceTableColumnsFunc
 		GetShardTableColumnOrderFn GetShardTableColumnOrderFunc
 		GetShardTableColumnsFn     GetShardTableColumnsFunc
+		GetShardMigrationFn        GetShardMigrationFunc
 	}
 )
 
@@ -137,6 +139,13 @@ func (t TestMysqlClient) GetShardTableColumns(ctx context.Context, keyspaceName,
 		return t.GetShardTableColumnsFn(ctx, keyspaceName, shard, tableName, tabletType)
 	}
 	panic("GetShardTableColumns is not implemented")
+}
+
+func (t TestMysqlClient) GetShardMigration(ctx context.Context, keyspaceName, shard, uuid string) (*OnlineDDLMigration, error) {
+	if t.GetShardMigrationFn != nil {
+		return t.GetShardMigrationFn(ctx, keyspaceName, shard, uuid)
+	}
+	panic("GetShardMigration is not implemented")
 }
 
 func (t TestMysqlClient) BuildSchema(ctx context.Context, psc PlanetScaleSource, schemaBuilder SchemaBuilder) error {
@@ -180,6 +189,7 @@ type (
 	ColumnOrderFunc        func(ctx context.Context, keyspace, tableName string) ([]string, error)
 	ShardColumnOrderFunc   func(ctx context.Context, ps PlanetScaleSource, keyspace, shard, tableName string) ([]string, error)
 	ShardColumnDetailsFunc func(ctx context.Context, ps PlanetScaleSource, keyspace, shard, tableName string) ([]ColumnDetail, error)
+	ShardMigrationFunc     func(ctx context.Context, ps PlanetScaleSource, keyspace, shard, uuid string) (*OnlineDDLMigration, error)
 
 	TestConnectClient struct {
 		ReadFn               ReadFunc
@@ -189,6 +199,7 @@ type (
 		ColumnOrderFn        ColumnOrderFunc
 		ShardColumnOrderFn   ShardColumnOrderFunc
 		ShardColumnDetailsFn ShardColumnDetailsFunc
+		ShardMigrationFn     ShardMigrationFunc
 	}
 )
 
@@ -248,6 +259,15 @@ func (tcc *TestConnectClient) ShardColumnOrder(ctx context.Context, ps PlanetSca
 func (tcc *TestConnectClient) ShardColumnDetails(ctx context.Context, ps PlanetScaleSource, keyspace, shard, tableName string) ([]ColumnDetail, error) {
 	if tcc.ShardColumnDetailsFn != nil {
 		return tcc.ShardColumnDetailsFn(ctx, ps, keyspace, shard, tableName)
+	}
+	return nil, ErrColumnOrderUnavailable
+}
+
+// ShardMigration implements ShardMigrationReader; without ShardMigrationFn
+// it reports ErrColumnOrderUnavailable (no step-over of a cut-over).
+func (tcc *TestConnectClient) ShardMigration(ctx context.Context, ps PlanetScaleSource, keyspace, shard, uuid string) (*OnlineDDLMigration, error) {
+	if tcc.ShardMigrationFn != nil {
+		return tcc.ShardMigrationFn(ctx, ps, keyspace, shard, uuid)
 	}
 	return nil, ErrColumnOrderUnavailable
 }

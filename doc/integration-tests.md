@@ -137,7 +137,9 @@ make test-e2e
 Schema changes are applied in one of two ways:
 
 - **Direct Online DDL** (default): each `ALTER` runs on the connection with
-  `ddl_strategy = 'vitess'`. The branch must have safe migrations off.
+  `ddl_strategy = 'vitess'`. The branch must have safe migrations off. Only
+  this way runs the `rename_readd` case (a column renamed and its old name
+  added again in one `ALTER`), which a deploy request can't express.
 - **Deploy requests**: with `E2E_PS_ORG`, `E2E_PS_DATABASE` and `E2E_PS_BRANCH`
   set, every schema change goes through a deploy request from a short-lived dev
   branch into that branch, using the `pscale` CLI (and `mysql`, for

@@ -112,7 +112,9 @@ jobs:
   # labeled "e2e", and when the workflow is started by hand. The two keyspaces
   # with the tracker off (where the connector asks for the tracker and a
   # re-sync) only run when asked for: the "e2e-tracker-off" label on a pull
-  # request, or the checkbox when starting the workflow by hand.
+  # request, or the checkbox when starting the workflow by hand. Adding one of
+  # the two labels starts that label's keyspaces; a push to a labeled pull
+  # request runs the keyspaces of every e2e label it has.
   #
   # It has no static secrets: planetscale/auth-action exchanges the job's
   # GitHub OIDC token for a short-lived PlanetScale service token, and the
@@ -125,20 +127,27 @@ jobs:
   e2e-plan:
     name: E2E plan
     runs-on: ubuntu-latest
+    # When a label is added, only that label counts: adding another label to
+    # a pull request that already has "e2e" must not start the hour-long jobs
+    # again, and adding both e2e labels starts each set of keyspaces once.
     if: >-
       vars.E2E_PS_OIDC_TRUST != '' &&
       (github.event_name == 'push' ||
        github.event_name == 'workflow_dispatch' ||
        (github.event.pull_request.head.repo.full_name == github.repository &&
-        (contains(github.event.pull_request.labels.*.name, 'e2e') ||
-         contains(github.event.pull_request.labels.*.name, 'e2e-tracker-off'))))
+        ((github.event.action == 'labeled' &&
+          (github.event.label.name == 'e2e' || github.event.label.name == 'e2e-tracker-off')) ||
+         (github.event.action != 'labeled' &&
+          (contains(github.event.pull_request.labels.*.name, 'e2e') ||
+           contains(github.event.pull_request.labels.*.name, 'e2e-tracker-off'))))))
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - id: plan
         env:
-          TRACKER_ON: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'e2e') }}
-          TRACKER_OFF: ${{ (github.event_name == 'workflow_dispatch' && inputs.e2e_tracker_off) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'e2e-tracker-off')) }}
+          # On a "labeled" event only the label being added counts.
+          TRACKER_ON: ${{ github.event_name != 'pull_request' || (github.event.action == 'labeled' && github.event.label.name == 'e2e') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'e2e')) }}
+          TRACKER_OFF: ${{ (github.event_name == 'workflow_dispatch' && inputs.e2e_tracker_off) || (github.event_name == 'pull_request' && ((github.event.action == 'labeled' && github.event.label.name == 'e2e-tracker-off') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'e2e-tracker-off')))) }}
         run: |
           entries=()
           if [ "$TRACKER_ON" = "true" ]; then

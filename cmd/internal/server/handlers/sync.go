@@ -268,7 +268,7 @@ keyspaces:
 					readCtx = lib.WithShardColumnOrder(readCtx, lib.ShardColumnOrder{Shard: shardName, Columns: so.live})
 				}
 				if r, ok := trackedShards[shardName]; ok {
-					if stepOver := trackedStepOver(logger, ks.SchemaName, table.TableName, shardName, r, stepOverColumns[shardName]); stepOver != nil {
+					if stepOver := trackedStepOver(ctx, db, psc, logger, ks.SchemaName, table.TableName, shardName, r, stepOverColumns[shardName]); stepOver != nil {
 						readCtx = lib.WithTrackedStepOver(readCtx, *stepOver)
 					}
 				}
@@ -827,6 +827,12 @@ func stepOverCandidates(ctx context.Context, db *lib.ConnectClient, logger Seria
 			logger.Info(prefix + "the column change also drops or renames a column; a selected new column will not be stepped over")
 			continue
 		}
+		// At the end only (see lib.StepOverDDLBlocker): the saved order must
+		// be the start of the live one.
+		if len(so.live) < len(saved) || !slices.EqualFunc(saved, so.live[:len(saved)], strings.EqualFold) {
+			logger.Info(prefix + "the new column(s) are not at the end of the table; a selected new column will not be stepped over")
+			continue
+		}
 		var wanted []string
 		for _, c := range added {
 			for _, sel := range selected {
@@ -884,7 +890,13 @@ func stepOverCandidates(ctx context.Context, db *lib.ConnectClient, logger Seria
 // column definitions read before the scan may not be those of the change that
 // added the column (the second change may have dropped a default after the
 // backfill), and the stream would need a step-over per cut-over.
-func trackedStepOver(logger Serializer, keyspace, table, shard string, r trackedRange, columns []string) *lib.TrackedStepOver {
+//
+// That one DDL must be a plain addition of columns at the end of the table
+// (lib.StepOverDDLBlocker). For an Online DDL cut-over, which looks the same
+// whatever the migration did, the migration's own statement is read from the
+// shard (SHOW VITESS_MIGRATIONS) and held to the same rule; a migration that
+// cannot be read gets no step-over.
+func trackedStepOver(ctx context.Context, db *lib.ConnectClient, psc *lib.PlanetScaleSource, logger Serializer, keyspace, table, shard string, r trackedRange, columns []string) *lib.TrackedStepOver {
 	if len(columns) == 0 || r.cursor == "" || r.verifiedTo == "" {
 		return nil
 	}
@@ -895,13 +907,33 @@ func trackedStepOver(logger Serializer, keyspace, table, shard string, r tracked
 	}
 	// Column names alone cannot tell an added column from a renamed and
 	// re-added one: the statement must show a plain addition.
-	if why := lib.StepOverDDLBlocker(r.ddl, table); why != "" {
+	why, migrationUUID := lib.StepOverDDLBlocker(r.ddl, table)
+	if why == "" && migrationUUID != "" {
+		why = migrationStepOverBlocker(ctx, db, psc, keyspace, table, shard, migrationUUID)
+	}
+	if why != "" {
 		logger.Info(fmt.Sprintf("%s%s; a selected new column will not be stepped over", prefix, why))
 		return nil
 	}
 	logger.Info(fmt.Sprintf("%snew column(s) %s may be left out of binlog events up to %s, written before the tracked schema change that added them",
 		prefix, strings.Join(columns, ","), r.verifiedTo))
 	return &lib.TrackedStepOver{Shard: shard, Cursor: r.cursor, VerifiedTo: r.verifiedTo, Columns: slices.Clone(columns)}
+}
+
+// migrationStepOverBlocker reads the Online DDL migration whose cut-over the
+// schema history scan saw from the shard, and returns why it must not be
+// stepped over (lib.StepOverMigrationBlocker), or "". A client that cannot
+// read migrations, or a failing read, is a blocker too.
+func migrationStepOverBlocker(ctx context.Context, db *lib.ConnectClient, psc *lib.PlanetScaleSource, keyspace, table, shard, uuid string) string {
+	reader, ok := (*db).(lib.ShardMigrationReader)
+	if !ok {
+		return fmt.Sprintf("the Online DDL migration %s of the cut-over cannot be read", uuid)
+	}
+	migration, err := reader.ShardMigration(ctx, *psc, keyspace, shard, uuid)
+	if err != nil {
+		return fmt.Sprintf("the Online DDL migration %s of the cut-over could not be read (%v)", uuid, err)
+	}
+	return lib.StepOverMigrationBlocker(migration, uuid, table)
 }
 
 // pendingColumnOrder is a shard's live column order waiting to be saved.

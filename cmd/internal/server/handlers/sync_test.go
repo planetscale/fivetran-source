@@ -2210,6 +2210,27 @@ func stepOverSelection(selected ...string) *fivetransdk.Selection_WithSchema {
 // a_add_after (what a deploy request runs).
 const onlineDDLCutOver = "RENAME TABLE `a_add_after` TO `_vt_hld_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_`, `_vt_vrp_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_` TO `a_add_after`, `_vt_hld_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_` TO `_vt_vrp_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_`"
 
+// onlineDDLCutOverUUID is that migration's UUID as SHOW VITESS_MIGRATIONS
+// has it.
+const onlineDDLCutOverUUID = "6ace8bce_f732_11ea_87e9_f875a4d24e90"
+
+// stepOverLive is a_add_after's order after a column was added at the end,
+// the only place a step-over is offered for (historianLive adds it
+// mid-table).
+var stepOverLive = []string{"id", "a", "b", "c", "newcol"}
+
+// addColumnMigration is the cut-over's migration when it added newcol at the
+// end of a_add_after.
+func addColumnMigration(mod func(*lib.OnlineDDLMigration)) func(string, string) (*lib.OnlineDDLMigration, error) {
+	return func(shard, uuid string) (*lib.OnlineDDLMigration, error) {
+		m := &lib.OnlineDDLMigration{UUID: uuid, Table: "a_add_after", Statement: "alter table a_add_after add column newcol int", Status: "complete"}
+		if mod != nil {
+			mod(m)
+		}
+		return m, nil
+	}
+}
+
 var trackedTo30 = lib.SchemaHistory{
 	Verdict: lib.SchemaHistoryTracked, DDL: onlineDDLCutOver, DDLCount: 1,
 	Progress: &lib.SchemaScanProgress{Position: "MySQL56/old:1-30", Tracked: true, DDLs: 1},
@@ -2236,7 +2257,10 @@ type stepOverCase struct {
 	// perShard live orders (sharded); nil for unsharded
 	perShard map[string][]string
 	details  func(shard string) ([]lib.ColumnDetail, error)
-	selected []string
+	// migration answers SHOW VITESS_MIGRATIONS for the cut-over's migration;
+	// default: addColumnMigration(nil)
+	migration func(shard, uuid string) (*lib.OnlineDDLMigration, error)
+	selected  []string
 	// calls records "details" and "scan" in call order
 	calls *[]string
 }
@@ -2285,6 +2309,15 @@ func runStepOver(t *testing.T, c stepOverCase) (map[string]*lib.TrackedStepOver,
 			return c.details(shard)
 		}
 	}
+	if c.migration == nil {
+		c.migration = addColumnMigration(nil)
+	}
+	tcc.ShardMigrationFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, uuid string) (*lib.OnlineDDLMigration, error) {
+		if c.calls != nil {
+			*c.calls = append(*c.calls, "migration "+uuid)
+		}
+		return c.migration(shard, uuid)
+	}
 	state := historianTestState(t, historianSaved, c.positions)
 	tl := historianTestLogger(c.live)
 	assert.NoError(t, (&Sync{}).Handle(context.Background(), &lib.PlanetScaleSource{}, &db, tl, state, stepOverSelection(c.selected...)))
@@ -2297,8 +2330,8 @@ func runStepOver(t *testing.T, c stepOverCase) (map[string]*lib.TrackedStepOver,
 func TestTrackedStepOverOffered(t *testing.T) {
 	got, tasks := runStepOver(t, stepOverCase{
 		verdicts: map[string]lib.SchemaHistory{"-": trackedTo30},
-		live:     historianLive,
-		details:  func(string) ([]lib.ColumnDetail, error) { return nullableDetails(historianLive), nil },
+		live:     stepOverLive,
+		details:  func(string) ([]lib.ColumnDetail, error) { return nullableDetails(stepOverLive), nil },
 	})
 	assert.Empty(t, tasks)
 	if assert.NotNil(t, got["-"]) {
@@ -2309,10 +2342,10 @@ func TestTrackedStepOverOffered(t *testing.T) {
 // Every guard on the handler side: no step-over, so a selected new column
 // keeps vttablet's error (re-sync Task) as before.
 func TestTrackedStepOverNotOffered(t *testing.T) {
-	nullable := func(string) ([]lib.ColumnDetail, error) { return nullableDetails(historianLive), nil }
+	nullable := func(string) ([]lib.ColumnDetail, error) { return nullableDetails(stepOverLive), nil }
 	withDetail := func(mod func(*lib.ColumnDetail)) func(string) ([]lib.ColumnDetail, error) {
 		return func(string) ([]lib.ColumnDetail, error) {
-			d := nullableDetails(historianLive)
+			d := nullableDetails(stepOverLive)
 			for i := range d {
 				if d[i].Name == "newcol" {
 					mod(&d[i])
@@ -2323,27 +2356,74 @@ func TestTrackedStepOverNotOffered(t *testing.T) {
 	}
 	zero := "0"
 	for name, c := range map[string]stepOverCase{
-		"cursor past the change (no DDL)": {verdicts: map[string]lib.SchemaHistory{"-": noDDL}, live: historianLive, details: nullable},
-		"tracked without a scan position": {verdicts: map[string]lib.SchemaHistory{"-": trackedDDL}, live: historianLive, details: nullable},
-		"new column not selected":         {verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: historianLive, details: nullable, selected: []string{}},
+		"cursor past the change (no DDL)": {verdicts: map[string]lib.SchemaHistory{"-": noDDL}, live: stepOverLive, details: nullable},
+		"tracked without a scan position": {verdicts: map[string]lib.SchemaHistory{"-": trackedDDL}, live: stepOverLive, details: nullable},
+		"new column not selected":         {verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive, details: nullable, selected: []string{}},
 		"rename": {
 			verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: []string{"id", "a", "b", "c2"}, selected: []string{"c2"},
 			details: func(string) ([]lib.ColumnDetail, error) { return nullableDetails([]string{"id", "a", "b", "c2"}), nil },
 		},
-		"default":           {verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: historianLive, details: withDetail(func(d *lib.ColumnDetail) { d.Default = &zero })},
-		"not null":          {verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: historianLive, details: withDetail(func(d *lib.ColumnDetail) { d.Nullable = false })},
-		"generated":         {verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: historianLive, details: withDetail(func(d *lib.ColumnDetail) { d.Extra = "STORED GENERATED" })},
-		"primary key":       {verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: historianLive, details: withDetail(func(d *lib.ColumnDetail) { d.Key = "PRI" })},
-		"no column details": {verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: historianLive},
+		"default":           {verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive, details: withDetail(func(d *lib.ColumnDetail) { d.Default = &zero })},
+		"not null":          {verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive, details: withDetail(func(d *lib.ColumnDetail) { d.Nullable = false })},
+		"generated":         {verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive, details: withDetail(func(d *lib.ColumnDetail) { d.Extra = "STORED GENERATED" })},
+		"primary key":       {verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive, details: withDetail(func(d *lib.ColumnDetail) { d.Key = "PRI" })},
+		"no column details": {verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive},
 		// Round 4 item 3: only one schema change on the table in the scanned range.
-		"two schema changes":               {verdicts: map[string]lib.SchemaHistory{"-": withDDLs(trackedTo30, 2)}, live: historianLive, details: nullable},
-		"unknown number of schema changes": {verdicts: map[string]lib.SchemaHistory{"-": withDDLs(trackedTo30, -1)}, live: historianLive, details: nullable},
+		"two schema changes":               {verdicts: map[string]lib.SchemaHistory{"-": withDDLs(trackedTo30, 2)}, live: stepOverLive, details: nullable},
+		"unknown number of schema changes": {verdicts: map[string]lib.SchemaHistory{"-": withDDLs(trackedTo30, -1)}, live: stepOverLive, details: nullable},
 		"column details fail": {
-			verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: historianLive,
+			verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive,
 			details: func(string) ([]lib.ColumnDetail, error) { return nil, errors.New("shard target not available") },
 		},
-		"new column missing from the details": {
+		// Only at the end of the table (the saved order must be the start of
+		// the live one), whatever the migration says.
+		"added mid-table": {
 			verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: historianLive,
+			details: func(string) ([]lib.ColumnDetail, error) { return nullableDetails(historianLive), nil },
+		},
+		"added first": {
+			verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: []string{"newcol", "id", "a", "b", "c"},
+			details: func(string) ([]lib.ColumnDetail, error) {
+				return nullableDetails([]string{"newcol", "id", "a", "b", "c"}), nil
+			},
+		},
+		// The cut-over's migration decides (SHOW VITESS_MIGRATIONS on the
+		// shard): anything but columns added at the end, or a migration that
+		// can't be read, gets no step-over.
+		"migration not found": {
+			verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive, details: nullable,
+			migration: func(string, string) (*lib.OnlineDDLMigration, error) { return nil, nil },
+		},
+		"migration read fails": {
+			verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive, details: nullable,
+			migration: func(string, string) (*lib.OnlineDDLMigration, error) {
+				return nil, errors.New("online DDL is disabled")
+			},
+		},
+		"migration renames a column and re-adds its name": {
+			verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive, details: nullable,
+			migration: addColumnMigration(func(m *lib.OnlineDDLMigration) {
+				m.Statement = "alter table a_add_after change column newcol c2 int, add column newcol int"
+			}),
+		},
+		"migration adds the column after another": {
+			verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive, details: nullable,
+			migration: addColumnMigration(func(m *lib.OnlineDDLMigration) { m.Statement = "alter table a_add_after add column newcol int after c" }),
+		},
+		"migration on another table": {
+			verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive, details: nullable,
+			migration: addColumnMigration(func(m *lib.OnlineDDLMigration) { m.Table = "b_bystander" }),
+		},
+		"migration not complete": {
+			verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive, details: nullable,
+			migration: addColumnMigration(func(m *lib.OnlineDDLMigration) { m.Status = "running" }),
+		},
+		"another migration's row": {
+			verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive, details: nullable,
+			migration: addColumnMigration(func(m *lib.OnlineDDLMigration) { m.UUID = "00000000_f732_11ea_87e9_f875a4d24e90" }),
+		},
+		"new column missing from the details": {
+			verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive,
 			details: func(string) ([]lib.ColumnDetail, error) { return nullableDetails(historianSaved), nil },
 		},
 	} {
@@ -2362,13 +2442,13 @@ func TestTrackedStepOverNotOffered(t *testing.T) {
 // unknown gets none even with a tracked verdict.
 func TestTrackedStepOverPerShard(t *testing.T) {
 	positions := map[string]string{"-80": "MySQL56/s1:1-10", "80-": "MySQL56/s2:1-10"}
-	details := func(string) ([]lib.ColumnDetail, error) { return nullableDetails(historianLive), nil }
+	details := func(string) ([]lib.ColumnDetail, error) { return nullableDetails(stepOverLive), nil }
 
 	t.Run("only the tracked shard", func(t *testing.T) {
 		got, tasks := runStepOver(t, stepOverCase{
 			verdicts:  map[string]lib.SchemaHistory{"-80": {Verdict: lib.SchemaHistoryTracked, DDL: onlineDDLCutOver, DDLCount: 1, Progress: &lib.SchemaScanProgress{Position: "MySQL56/s1:1-30", DDLs: 1}}},
-			positions: positions, live: historianLive, details: details,
-			perShard: map[string][]string{"a_add_after/-80": historianLive, "a_add_after/80-": historianSaved, "b_bystander/-": {"id", "b"}},
+			positions: positions, live: stepOverLive, details: details,
+			perShard: map[string][]string{"a_add_after/-80": stepOverLive, "a_add_after/80-": historianSaved, "b_bystander/-": {"id", "b"}},
 		})
 		assert.Empty(t, tasks)
 		if assert.NotNil(t, got["-80"]) {
@@ -2384,7 +2464,7 @@ func TestTrackedStepOverPerShard(t *testing.T) {
 		tracked := lib.SchemaHistory{Verdict: lib.SchemaHistoryTracked, DDL: onlineDDLCutOver, DDLCount: 1, Progress: &lib.SchemaScanProgress{Position: "MySQL56/s1:1-30", DDLs: 1}}
 		got, tasks := runStepOver(t, stepOverCase{
 			verdicts:  map[string]lib.SchemaHistory{"-80": tracked, "80-": tracked},
-			positions: positions, live: historianLive, details: details,
+			positions: positions, live: stepOverLive, details: details,
 			// -80's live order can't be read.
 			perShard: map[string][]string{"a_add_after/80-": historianSaved, "b_bystander/-": {"id", "b"}},
 		})
@@ -2393,6 +2473,84 @@ func TestTrackedStepOverPerShard(t *testing.T) {
 		assert.True(t, read)
 		assert.Nil(t, v)
 	})
+}
+
+// Thread r4792170081: once a scan has saved an untracked finding on a shard's
+// cursor, reverting the schema change (so that the orders match again) does
+// not make the events in between readable: the shard stays blocked, with the
+// Task, until the cursor is reset.
+func TestUntrackedFindingKeepsTheShardBlockedAfterARevert(t *testing.T) {
+	psc := &lib.PlanetScaleSource{}
+	state := historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
+	finding := &lib.SchemaScanProgress{Position: "MySQL56/old:1-20", Untracked: true, DDL: "RENAME TABLE `a_add_after` TO ...", DDLs: 1}
+	state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].Shards["-"].SchemaScan = finding
+	// The live order is the saved one again.
+	tl := historianTestLogger(historianSaved)
+	var readTables []string
+	var resumed []*lib.SchemaScanProgress
+	db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+	db.(*lib.TestConnectClient).ScanSchemaHistoryFn = func(ctx context.Context, logger lib.DatabaseLogger, ps lib.PlanetScaleSource, tableName string, tc *psdbconnect.TableCursor, resume *lib.SchemaScanProgress) (lib.SchemaHistory, error) {
+		resumed = append(resumed, resume)
+		return lib.SchemaHistory{Verdict: lib.SchemaHistoryUntracked, DDL: resume.DDL, DDLCount: 2, Complete: true, Progress: resume}, nil
+	}
+	assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
+	// The scan resumed from the finding, and the table was not read.
+	assert.Equal(t, []*lib.SchemaScanProgress{finding}, resumed)
+	assert.Equal(t, []string{"b_bystander/-"}, readTables)
+	if assert.Len(t, tl.tasks, 1) {
+		assert.Contains(t, tl.tasks[0], "track_schema_versions")
+		assert.Contains(t, tl.tasks[0], `"a_add_after"`)
+	}
+	assert.Equal(t, "MySQL56/old:1-10", lastPosition(t, tl.states, "SalesDB:a_add_after", "-"))
+
+	// Without a finding on the cursor, matching orders need no scan.
+	state = historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
+	tl, readTables, resumed = historianTestLogger(historianSaved), nil, nil
+	assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
+	assert.Empty(t, resumed)
+	assert.Empty(t, tl.tasks)
+	assert.Equal(t, []string{"a_add_after/-", "b_bystander/-"}, readTables)
+}
+
+// The exception to it: an unselected column added at the end without the
+// tracker is accepted, and its untracked finding must not stay on the cursor.
+// With a read that leaves the cursor where it is, the next sync finds the
+// saved order caught up and reads the table; with the finding still there it
+// would raise the Task.
+func TestAcceptedUntrackedAppendClearsTheFinding(t *testing.T) {
+	appended := []string{"id", "a", "b", "c", "d"}
+	psc := &lib.PlanetScaleSource{}
+	state := historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
+	var readTables []string
+	// The read is complete but returns no new cursor, so the shard keeps the
+	// cursor (and whatever the scan saved on it).
+	db := lib.NewTestConnectClient(func(ctx context.Context, logger lib.DatabaseLogger, ps lib.PlanetScaleSource, tableName string, columns []string,
+		cur *psdbconnect.TableCursor, onResult lib.OnResult, onCursor lib.OnCursor, onUpdate lib.OnUpdate,
+	) (*lib.SerializedCursor, error) {
+		readTables = append(readTables, tableName+"/"+cur.Shard)
+		return nil, nil
+	})
+	scans := 0
+	db.(*lib.TestConnectClient).ScanSchemaHistoryFn = func(ctx context.Context, logger lib.DatabaseLogger, ps lib.PlanetScaleSource, tableName string, tc *psdbconnect.TableCursor, resume *lib.SchemaScanProgress) (lib.SchemaHistory, error) {
+		scans++
+		h := untrackedOneDDL
+		h.Progress = &lib.SchemaScanProgress{Position: "MySQL56/old:1-20", Untracked: true, DDL: h.DDL, DDLs: 1}
+		return h, nil
+	}
+	tl := historianTestLogger(appended)
+	assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
+	assert.Empty(t, tl.tasks)
+	assert.Equal(t, 1, scans)
+	stream := state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"]
+	assert.Nil(t, stream.Shards["-"].SchemaScan)
+	assert.Equal(t, appended, stream.SavedColumnOrder("-"))
+
+	// Next sync, same cursor: the saved order has caught up.
+	tl, readTables = historianTestLogger(appended), nil
+	assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
+	assert.Empty(t, tl.tasks)
+	assert.Equal(t, 1, scans)
+	assert.Equal(t, []string{"a_add_after/-", "b_bystander/-"}, readTables)
 }
 
 // boundedTestClient adds lib.PrimaryPositionReader to the test client.
@@ -2544,11 +2702,10 @@ func TestKnownShardOrderScanUnavailableRaisesTask(t *testing.T) {
 // it more than one DDL, so no step-over).
 func TestStepOverDetailsReadBeforeScan(t *testing.T) {
 	var calls []string
-	got, _ := runStepOver(t, stepOverCase{verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: historianLive, details: func(string) ([]lib.ColumnDetail, error) { return nullableDetails(historianLive), nil }, calls: &calls})
+	got, _ := runStepOver(t, stepOverCase{verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive, details: func(string) ([]lib.ColumnDetail, error) { return nullableDetails(stepOverLive), nil }, calls: &calls})
 	assert.NotNil(t, got)
-	if assert.Len(t, calls, 2) {
-		assert.Equal(t, []string{"details", "scan"}, calls)
-	}
+	// The migration is read after the scan, which names it.
+	assert.Equal(t, []string{"details", "scan", "migration " + onlineDDLCutOverUUID}, calls)
 }
 
 // Thread r4792170343: a direct ALTER that renames a column and re-adds its
@@ -2558,19 +2715,59 @@ func TestStepOverDetailsReadBeforeScan(t *testing.T) {
 func TestTrackedStepOverGatedOnTheDDL(t *testing.T) {
 	tl := historianTestLogger(historianSaved)
 	r := trackedRange{cursor: "MySQL56/old:1-10", verifiedTo: "MySQL56/old:1-30", ddls: 1}
-	for ddl, offered := range map[string]bool{
-		onlineDDLCutOver: true,
-		"ALTER TABLE a_add_after ADD COLUMN c INT NULL":                       true,
-		"ALTER TABLE a_add_after RENAME COLUMN a TO b, ADD COLUMN a INT NULL": false,
-		"ALTER TABLE a_add_after CHANGE COLUMN a b INT NULL":                  false,
-		"not sql": false,
-		"":        false,
-	} {
-		r.ddl = ddl
-		got := trackedStepOver(tl, "SalesDB", "a_add_after", "-", r, []string{"c"})
-		assert.Equal(t, offered, got != nil, ddl)
+	psc := &lib.PlanetScaleSource{}
+	var asked []string
+	withMigration := func(m *lib.OnlineDDLMigration, err error) *lib.ConnectClient {
+		db := lib.NewTestConnectClient(nil)
+		db.(*lib.TestConnectClient).ShardMigrationFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, uuid string) (*lib.OnlineDDLMigration, error) {
+			asked = append(asked, keyspace+"/"+shard+"/"+uuid)
+			return m, err
+		}
+		return &db
 	}
+	added, _ := addColumnMigration(nil)("-", onlineDDLCutOverUUID)
+	renamed, _ := addColumnMigration(func(m *lib.OnlineDDLMigration) {
+		m.Statement = "alter table a_add_after change column a b int, add column a int"
+	})("-", onlineDDLCutOverUUID)
+	for name, tc := range map[string]struct {
+		ddl     string
+		db      *lib.ConnectClient
+		offered bool
+	}{
+		"cut-over of a migration that added a column":   {onlineDDLCutOver, withMigration(added, nil), true},
+		"cut-over of a migration that renamed a column": {onlineDDLCutOver, withMigration(renamed, nil), false},
+		"cut-over of a migration that is not found":     {onlineDDLCutOver, withMigration(nil, nil), false},
+		"cut-over of a migration that can't be read":    {onlineDDLCutOver, withMigration(nil, errors.New("online DDL is disabled")), false},
+		"direct add column":                             {"ALTER TABLE a_add_after ADD COLUMN c INT NULL", withMigration(nil, errors.New("not asked")), true},
+		"direct add column, instant":                    {"ALTER TABLE a_add_after ADD COLUMN c INT NULL, ALGORITHM=INSTANT", withMigration(nil, errors.New("not asked")), true},
+		"direct add column after another":               {"ALTER TABLE a_add_after ADD COLUMN c INT NULL AFTER a", withMigration(added, nil), false},
+		"direct rename and re-add":                      {"ALTER TABLE a_add_after RENAME COLUMN a TO b, ADD COLUMN a INT NULL", withMigration(added, nil), false},
+		"direct change column":                          {"ALTER TABLE a_add_after CHANGE COLUMN a b INT NULL", withMigration(added, nil), false},
+		"not sql":                                       {"not sql", withMigration(added, nil), false},
+		"no statement":                                  {"", withMigration(added, nil), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			asked = nil
+			r.ddl = tc.ddl
+			got := trackedStepOver(context.Background(), tc.db, psc, tl, "SalesDB", "a_add_after", "-", r, []string{"c"})
+			assert.Equal(t, tc.offered, got != nil)
+			if tc.ddl == onlineDDLCutOver {
+				// The migration named by the cut-over, on this shard.
+				assert.Equal(t, []string{"SalesDB/-/" + onlineDDLCutOverUUID}, asked)
+			} else {
+				assert.Empty(t, asked)
+			}
+		})
+	}
+	t.Run("a client that can't read migrations", func(t *testing.T) {
+		r.ddl = onlineDDLCutOver
+		var db lib.ConnectClient = clientWithoutMigrations{lib.NewTestConnectClient(nil)}
+		assert.Nil(t, trackedStepOver(context.Background(), &db, psc, tl, "SalesDB", "a_add_after", "-", r, []string{"c"}))
+	})
 }
+
+// clientWithoutMigrations is a ConnectClient without lib.ShardMigrationReader.
+type clientWithoutMigrations struct{ lib.ConnectClient }
 
 // Thread r4792169919: the order checked before the schema history scan is
 // read again just before the read; if it moved (or can't be read) the table

@@ -76,13 +76,20 @@ type soResult struct {
 
 func soRead(t *testing.T, ctx context.Context, stop int, columns []string, streams ...*vstreamClientMock) soResult {
 	t.Helper()
+	return soReadStops(t, ctx, func() int { return stop }, columns, streams...)
+}
+
+// soReadStops is soRead with the current position asked from stop each time
+// Read looks it up.
+func soReadStops(t *testing.T, ctx context.Context, stop func() int, columns []string, streams ...*vstreamClientMock) soResult {
+	t.Helper()
 	var r soResult
 	ped := connectClient{}
 	vc := &vstreamConnectionMock{
 		vstreamFn: func(ctx context.Context, in *vtgatepb.VStreamRequest, opts ...grpc.CallOption) (vtgateservicepb.Vitess_VStreamClient, error) {
 			gtid := in.Vgtid.ShardGtids[0].Gtid
 			if gtid == "current" {
-				return &vstreamClientMock{responses: []*vtgatepb.VStreamResponse{soEvents(soVGTID(stop))}}, nil
+				return &vstreamClientMock{responses: []*vtgatepb.VStreamResponse{soEvents(soVGTID(stop()))}}, nil
 			}
 			r.filters = append(r.filters, in.Filter.Rules[0].Filter)
 			r.starts = append(r.starts, gtid)
@@ -395,31 +402,101 @@ func TestPositionAtLeastGTIDSets(t *testing.T) {
 
 // Thread r4792170343: column names alone can't tell an added column from a
 // renamed and re-added one, so the step-over also needs the statement to
-// show a plain addition.
+// show a plain addition, at the end of the table. An Online DDL cut-over
+// only names its migration: the caller checks that one's statement.
 func TestStepOverDDLBlocker(t *testing.T) {
 	const vrp = "_vt_vrp_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_"
 	const hld = "_vt_hld_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_"
+	const uuid = "6ace8bce_f732_11ea_87e9_f875a4d24e90"
 	cutOver := "RENAME TABLE `t` TO `" + hld + "`, `" + vrp + "` TO `t`, `" + hld + "` TO `" + vrp + "`"
 	for name, tc := range map[string]struct {
 		ddl   string
 		allow bool
+		uuid  string
 	}{
-		"online ddl cut-over":                 {cutOver, true},
-		"direct add column":                   {"ALTER TABLE `t` ADD COLUMN `c` INT NULL", true},
-		"direct add columns":                  {"alter table t add column c int null, add column d varchar(10) null after id", true},
-		"rename and re-add":                   {"ALTER TABLE t RENAME COLUMN a TO b, ADD COLUMN a INT NULL", false},
-		"change column":                       {"ALTER TABLE t CHANGE COLUMN a b INT NULL", false},
-		"modify column":                       {"ALTER TABLE t MODIFY COLUMN a BIGINT NULL", false},
-		"drop column":                         {"ALTER TABLE t DROP COLUMN a, ADD COLUMN b INT NULL", false},
-		"alter of another table":              {"ALTER TABLE u ADD COLUMN c INT NULL", false},
-		"several statements":                  {"ALTER TABLE t ADD COLUMN c INT NULL; ALTER TABLE t RENAME COLUMN a TO b", false},
-		"unparseable":                         {"ALTER TABLE t ADD COLUMN", false},
-		"no statement":                        {"", false},
-		"rename table that is not a cut-over": {"RENAME TABLE `t_old` TO `t`", false},
-		"pt-osc style swap":                   {"RENAME TABLE `t` TO `_t_old`, `_t_new` TO `t`", false},
+		"online ddl cut-over":                 {cutOver, true, uuid},
+		"plain swap of the migration's table": {"RENAME TABLE `t` TO `" + hld + "`, `" + vrp + "` TO `t`", true, uuid},
+		"direct add column":                   {"ALTER TABLE `t` ADD COLUMN `c` INT NULL", true, ""},
+		"direct add columns":                  {"alter table t add column c int null, add column d varchar(10) null", true, ""},
+		"direct add, instant":                 {"ALTER TABLE t ADD COLUMN c INT NULL, ALGORITHM=INSTANT", true, ""},
+		"direct add, algorithm and lock":      {"ALTER TABLE t ADD COLUMN c INT NULL, ALGORITHM=INPLACE, LOCK=NONE", true, ""},
+		"direct add after a column":           {"alter table t add column c int null, add column d varchar(10) null after id", false, ""},
+		"direct add first":                    {"ALTER TABLE t ADD COLUMN c INT NULL FIRST", false, ""},
+		"algorithm only":                      {"ALTER TABLE t ALGORITHM=INSTANT", false, ""},
+		"add column and index":                {"ALTER TABLE t ADD COLUMN c INT NULL, ADD INDEX idx_c (c)", false, ""},
+		"rename and re-add":                   {"ALTER TABLE t RENAME COLUMN a TO b, ADD COLUMN a INT NULL", false, ""},
+		"change column":                       {"ALTER TABLE t CHANGE COLUMN a b INT NULL", false, ""},
+		"modify column":                       {"ALTER TABLE t MODIFY COLUMN a BIGINT NULL", false, ""},
+		"drop column":                         {"ALTER TABLE t DROP COLUMN a, ADD COLUMN b INT NULL", false, ""},
+		"alter of another table":              {"ALTER TABLE u ADD COLUMN c INT NULL", false, ""},
+		"several statements":                  {"ALTER TABLE t ADD COLUMN c INT NULL; ALTER TABLE t RENAME COLUMN a TO b", false, ""},
+		"unparseable":                         {"ALTER TABLE t ADD COLUMN", false, ""},
+		"no statement":                        {"", false, ""},
+		"rename table that is not a cut-over": {"RENAME TABLE `t_old` TO `t`", false, ""},
+		"pt-osc style swap":                   {"RENAME TABLE `t` TO `_t_old`, `_t_new` TO `t`", false, ""},
+		"gh-ost style swap":                   {"RENAME TABLE `t` TO `_t_del`, `_t_gho` TO `t`", false, ""},
+		"online ddl table name before v20":    {"RENAME TABLE `t` TO `" + hld + "`, `_6ace8bce_f732_11ea_87e9_f875a4d24e90_20200915120410_vrepl` TO `t`", false, ""},
+		"a held table swapped in":             {"RENAME TABLE `t` TO `" + vrp + "`, `" + hld + "` TO `t`", false, ""},
+		"cut-over that also names a table":    {"RENAME TABLE `t` TO `other`, `" + vrp + "` TO `t`", false, ""},
+		"cut-over of another table":           {"RENAME TABLE `u` TO `" + hld + "`, `" + vrp + "` TO `u`", false, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			why := StepOverDDLBlocker(tc.ddl, "t")
+			why, got := StepOverDDLBlocker(tc.ddl, "t")
+			if tc.allow {
+				assert.Empty(t, why)
+			} else {
+				assert.NotEmpty(t, why)
+			}
+			assert.Equal(t, tc.uuid, got)
+		})
+	}
+}
+
+// The cut-over of an Online DDL migration looks the same whatever the
+// migration did, so its own statement decides: only columns added at the
+// end, by this migration, on this table, completed.
+func TestStepOverMigrationBlocker(t *testing.T) {
+	const uuid = "6ace8bce_f732_11ea_87e9_f875a4d24e90"
+	m := func(mod func(*OnlineDDLMigration)) *OnlineDDLMigration {
+		migration := &OnlineDDLMigration{UUID: uuid, Table: "t", Statement: "alter table t add column c int", Status: "complete"}
+		if mod != nil {
+			mod(migration)
+		}
+		return migration
+	}
+	statement := func(sql string) *OnlineDDLMigration {
+		return m(func(o *OnlineDDLMigration) { o.Statement = sql })
+	}
+	for name, tc := range map[string]struct {
+		migration *OnlineDDLMigration
+		allow     bool
+	}{
+		"add column":                 {m(nil), true},
+		"add columns":                {statement("ALTER TABLE `t` ADD COLUMN `c` int, ADD COLUMN `d` varchar(10)"), true},
+		"add column, algorithm":      {statement("alter table t add column c int, algorithm = instant"), true},
+		"status in upper case":       {m(func(o *OnlineDDLMigration) { o.Status = "COMPLETE" }), true},
+		"no migration":               {nil, false},
+		"another migration":          {m(func(o *OnlineDDLMigration) { o.UUID = "00000000_f732_11ea_87e9_f875a4d24e90" }), false},
+		"another table":              {m(func(o *OnlineDDLMigration) { o.Table = "u" }), false},
+		"running":                    {m(func(o *OnlineDDLMigration) { o.Status = "running" }), false},
+		"failed":                     {m(func(o *OnlineDDLMigration) { o.Status = "failed" }), false},
+		"no statement":               {statement(""), false},
+		"change column and re-add":   {statement("alter table t change column a b int, add column a int"), false},
+		"rename column and re-add":   {statement("alter table t rename column a to b, add column a int"), false},
+		"add column after":           {statement("alter table t add column c int after a"), false},
+		"add column first":           {statement("alter table t add column c int first"), false},
+		"add column and index":       {statement("alter table t add column c int, add key idx_c (c)"), false},
+		"add index only":             {statement("alter table t add key idx_b (b)"), false},
+		"modify column":              {statement("alter table t modify column a bigint"), false},
+		"drop column":                {statement("alter table t drop column a"), false},
+		"statement of another table": {statement("alter table u add column c int"), false},
+		"revert":                     {statement("revert vitess_migration '88e39fc4_f55e_5ad4_a197_d52d4af5c6c0'"), false},
+		"create table":               {statement("create table t (id int primary key)"), false},
+		"several statements":         {statement("alter table t add column c int; alter table t drop column a"), false},
+		"unparseable":                {statement("alter table t add column"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			why := StepOverMigrationBlocker(tc.migration, uuid, "t")
 			if tc.allow {
 				assert.Empty(t, why)
 			} else {
@@ -461,6 +538,40 @@ func TestRead_TrackedStepOverEarlyStopKeepsStartCursor(t *testing.T) {
 		}},
 	)
 	assert.ErrorIs(t, r.err, ErrReadStoppedEarly)
+	assert.Empty(t, r.checkpoints)
+	assert.Equal(t, sp(10), r.cursor)
+}
+
+// A reduced stream that times out after some progress goes round Read's loop
+// again. If the current position is then the cursor's own (with UseReplica
+// it can come from a replica that is behind), Read has "no new rows" while
+// still leaving the column out: that is a refused step-over (re-sync Task)
+// with the cursor the reduced stream started from, not a finished read.
+func TestRead_TrackedStepOverRefusedWhenNoNewRowsInReducedStream(t *testing.T) {
+	stops := []int{25, 12}
+	stop := func() int {
+		next := stops[0]
+		if len(stops) > 1 {
+			stops = stops[1:]
+		}
+		return next
+	}
+	sent := false
+	r := soReadStops(
+		t, soCtx(30), stop, soAll,
+		soErrStream(stepOverMissingColumn("added_col")),
+		&vstreamClientMock{recvFn: func() (*vtgatepb.VStreamResponse, error) {
+			if !sent {
+				sent = true
+				return soEvents(soFields(soOldFields), soRows(soOldFields, soOldRow), soVGTID(12)), nil
+			}
+			return nil, status.Error(codes.DeadlineExceeded, "server deadline")
+		}},
+	)
+	assert.Error(t, r.err)
+	assert.True(t, IsVStreamSchemaIncompatibilityError(r.err), r.err)
+	assert.NotErrorIs(t, r.err, ErrReadStoppedEarly)
+	assert.Equal(t, []string{soFull, soReduced}, r.filters)
 	assert.Empty(t, r.checkpoints)
 	assert.Equal(t, sp(10), r.cursor)
 }
