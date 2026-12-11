@@ -1155,6 +1155,24 @@ func (p connectClient) ShardColumnDetails(ctx context.Context, ps PlanetScaleSou
 	return (*p.Mysql).GetShardTableColumns(ctx, keyspace, shard, tableName, tabletType)
 }
 
+// ShardMigrationReader is implemented by a ConnectClient that can read an
+// Online DDL migration as one shard has it (see MysqlClient.GetShardMigration).
+type ShardMigrationReader interface {
+	ShardMigration(ctx context.Context, ps PlanetScaleSource, keyspace, shard, uuid string) (*OnlineDDLMigration, error)
+}
+
+var _ ShardMigrationReader = connectClient{}
+
+// ShardMigration returns the shard's row of SHOW VITESS_MIGRATIONS for the
+// migration (nil if it has none), read on the shard's primary, or
+// ErrColumnOrderUnavailable.
+func (p connectClient) ShardMigration(ctx context.Context, ps PlanetScaleSource, keyspace, shard, uuid string) (*OnlineDDLMigration, error) {
+	if p.Mysql == nil || *p.Mysql == nil {
+		return nil, ErrColumnOrderUnavailable
+	}
+	return (*p.Mysql).GetShardMigration(ctx, keyspace, shard, uuid)
+}
+
 // PrimaryPositionReader is implemented by a ConnectClient that can read a
 // shard's current binlog position on its primary. Every tablet of a shard has
 // applied a subset of the primary's GTIDs, so a position read from the
