@@ -1121,16 +1121,20 @@ type ShardColumnOrderReader interface {
 var _ ShardColumnOrderReader = connectClient{}
 
 // ShardColumnOrder returns every column of the table in table order on one
-// shard (of ps's tablet type), or ErrColumnOrderUnavailable.
+// shard, or ErrColumnOrderUnavailable.
+//
+// It is read from the shard's primary, also with UseReplica. The primary has
+// every schema change that any replica has: if its order matches the saved
+// one, the replica the VStream runs on cannot have applied a column change
+// since the cursor either (apart from one that was reverted again). An order
+// read from a replica could come from one that is behind the stream's
+// replica, and a reorder would then pass the check unseen. The order of an
+// unsharded table (ColumnOrder) comes from the primary as well.
 func (p connectClient) ShardColumnOrder(ctx context.Context, ps PlanetScaleSource, keyspace, shard, tableName string) ([]string, error) {
 	if p.Mysql == nil || *p.Mysql == nil {
 		return nil, ErrColumnOrderUnavailable
 	}
-	tabletType := psdbconnect.TabletType_primary
-	if ps.UseReplica {
-		tabletType = psdbconnect.TabletType_replica
-	}
-	return (*p.Mysql).GetShardTableColumnOrder(ctx, keyspace, shard, tableName, tabletType)
+	return (*p.Mysql).GetShardTableColumnOrder(ctx, keyspace, shard, tableName, psdbconnect.TabletType_primary)
 }
 
 // ShardColumnDetailsReader is implemented by a ConnectClient that can read
