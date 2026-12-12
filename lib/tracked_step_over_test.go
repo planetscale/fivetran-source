@@ -582,3 +582,87 @@ func TestVStreamFieldsArePositional(t *testing.T) {
 	assert.False(t, vstreamFieldsArePositional(sqltypes.MakeTestFields("@2|@1", "int64|int64")))
 	assert.False(t, vstreamFieldsArePositional(nil))
 }
+
+// Vitess's schema.IsOnlineDDLUUID takes [0-f], which is every character from
+// "0" to "f": punctuation and upper-case letters too. The UUID goes into a
+// query, so only the form SHOW VITESS_MIGRATIONS prints is taken.
+func TestIsOnlineDDLMigrationUUID(t *testing.T) {
+	for uuid, want := range map[string]bool{
+		"6ace8bce_f732_11ea_87e9_f875a4d24e90":  true,
+		"00000000_0000_0000_0000_000000000000":  true,
+		"6ACE8BCE_F732_11EA_87E9_F875A4D24E90":  false,
+		"6ace8bce-f732-11ea-87e9-f875a4d24e90":  false,
+		"6ace8bcef73211ea87e9f875a4d24e90":      false,
+		"6ace8bce_f732_11ea_87e9_f875a4d24e9":   false,
+		"6ace8bce_f732_11ea_87e9_f875a4d24e900": false,
+		"6ace8bc\\_f732_11ea_87e9_f875a4d24e90": false,
+		"6ace8bc;_f732_11ea_87e9_f875a4d24e90":  false,
+		"6ace8bc`_f732_11ea_87e9_f875a4d24e90":  false,
+		"6ace8bc=_f732_11ea_87e9_f875a4d24e90":  false,
+		"6ace8bc'_f732_11ea_87e9_f875a4d24e90":  false,
+		"6ace8bcg_f732_11ea_87e9_f875a4d24e90":  false,
+		"":                                      false,
+	} {
+		assert.Equal(t, want, IsOnlineDDLMigrationUUID(uuid), uuid)
+	}
+}
+
+// A cut-over whose swapped-in table name has such a character where the UUID
+// is expected is not taken for an Online DDL cut-over.
+func TestStepOverDDLBlockerRefusesAnOddUUID(t *testing.T) {
+	ddl := "RENAME TABLE `t` TO `_vt_hld_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_`, `_vt_vrp_6ACE8BCEf73211ea87e9f875a4d24e90_20200915120410_` TO `t`"
+	why, uuid := StepOverDDLBlocker(ddl, "t")
+	assert.NotEmpty(t, why)
+	assert.Empty(t, uuid)
+}
+
+func TestStepOverMigrationPending(t *testing.T) {
+	const uuid = "6ace8bce_f732_11ea_87e9_f875a4d24e90"
+	m := func(status string) *OnlineDDLMigration {
+		return &OnlineDDLMigration{UUID: uuid, Table: "t", Statement: "alter table t add column c int", Status: status}
+	}
+	for _, status := range []string{"requested", "queued", "ready", "running", "RUNNING"} {
+		assert.True(t, StepOverMigrationPending(m(status), uuid, "t"), status)
+	}
+	for _, status := range []string{"complete", "failed", "cancelled", ""} {
+		assert.False(t, StepOverMigrationPending(m(status), uuid, "t"), status)
+	}
+	assert.False(t, StepOverMigrationPending(nil, uuid, "t"))
+	assert.False(t, StepOverMigrationPending(m("running"), "00000000_f732_11ea_87e9_f875a4d24e90", "t"), "another migration")
+	assert.False(t, StepOverMigrationPending(m("running"), uuid, "u"), "another table")
+}
+
+// SHOW VITESS_MIGRATIONS LIKE can return more than the migration asked for:
+// only its row on the shard counts, and two such rows are an error.
+func TestPickShardMigration(t *testing.T) {
+	const uuid = "6ace8bce_f732_11ea_87e9_f875a4d24e90"
+	row := func(shard, uuid, table string) shardMigrationRow {
+		return shardMigrationRow{shard: shard, migration: OnlineDDLMigration{UUID: uuid, Table: table, Status: "complete"}}
+	}
+	t.Run("the row of the migration on the shard", func(t *testing.T) {
+		got, err := pickShardMigration([]shardMigrationRow{
+			row("80-", uuid, "other_shard"),
+			row("-80", "6ace8bceXf732_11ea_87e9_f875a4d24e90", "wildcard_match"),
+			row("-80", uuid, "t"),
+		}, "-80", uuid)
+		assert.NoError(t, err)
+		if assert.NotNil(t, got) {
+			assert.Equal(t, "t", got.Table)
+		}
+	})
+	t.Run("only another shard's row", func(t *testing.T) {
+		got, err := pickShardMigration([]shardMigrationRow{row("80-", uuid, "t")}, "-80", uuid)
+		assert.NoError(t, err)
+		assert.Nil(t, got)
+	})
+	t.Run("no rows", func(t *testing.T) {
+		got, err := pickShardMigration(nil, "-80", uuid)
+		assert.NoError(t, err)
+		assert.Nil(t, got)
+	})
+	t.Run("two rows for the migration on the shard", func(t *testing.T) {
+		got, err := pickShardMigration([]shardMigrationRow{row("-80", uuid, "t"), row("-80", uuid, "t")}, "-80", uuid)
+		assert.Error(t, err)
+		assert.Nil(t, got)
+	})
+}

@@ -377,8 +377,36 @@ func onlineDDLCutOverUUID(r *sqlparser.RenameTable, table string) (string, bool)
 			}
 		}
 	}
-	if !schema.IsOnlineDDLUUID(uuid) {
+	if !IsOnlineDDLMigrationUUID(uuid) {
 		return "", false
 	}
 	return uuid, true
+}
+
+// onlineDDLMigrationUUID is the form of an Online DDL migration UUID in
+// SHOW VITESS_MIGRATIONS: lower-case hexadecimal digits in groups of 8, 4, 4,
+// 4 and 12, joined by underscores.
+var onlineDDLMigrationUUID = regexp.MustCompile(`^[0-9a-f]{8}_[0-9a-f]{4}_[0-9a-f]{4}_[0-9a-f]{4}_[0-9a-f]{12}$`)
+
+// IsOnlineDDLMigrationUUID reports whether uuid has the form of an Online DDL
+// migration UUID. It is stricter than Vitess's schema.IsOnlineDDLUUID, whose
+// character class [0-f] also takes punctuation and upper-case letters.
+func IsOnlineDDLMigrationUUID(uuid string) bool {
+	return onlineDDLMigrationUUID.MatchString(uuid)
+}
+
+// StepOverMigrationPending reports whether the Online DDL migration uuid on
+// table is not finished yet. The cut-over reaches the binary log before the
+// migration is marked complete, so a sync can see it in between: the next
+// sync asks again, where a migration in any other state is refused for good
+// (StepOverMigrationBlocker).
+func StepOverMigrationPending(m *OnlineDDLMigration, uuid, table string) bool {
+	if m == nil || m.UUID != uuid || m.Table != table {
+		return false
+	}
+	switch strings.ToLower(m.Status) {
+	case "requested", "queued", "ready", "running":
+		return true
+	}
+	return false
 }

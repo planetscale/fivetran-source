@@ -10,7 +10,7 @@ import (
 
 	"github.com/pkg/errors"
 	psdbconnect "github.com/planetscale/airbyte-source/proto/psdbconnect/v1alpha1"
-	"vitess.io/vitess/go/vt/schema"
+	"vitess.io/vitess/go/sqltypes"
 )
 
 type MysqlClient interface {
@@ -253,14 +253,12 @@ func (p mysqlClient) GetShardTableColumns(ctx context.Context, keyspaceName, sha
 	return columns, nil
 }
 
-// shardDB returns the connection pool targeted at keyspace:shard, opening it
-// on first use.
 // GetShardMigration returns one shard's row of SHOW VITESS_MIGRATIONS for the
 // Online DDL migration uuid, or nil if the shard has none. The query goes to
 // the shard's primary, also with UseReplica: a replica refuses it ("online
 // DDL is disabled"). A password with the reader role can run it.
 func (p mysqlClient) GetShardMigration(ctx context.Context, keyspaceName, shard, uuid string) (*OnlineDDLMigration, error) {
-	if !schema.IsOnlineDDLUUID(uuid) {
+	if !IsOnlineDDLMigrationUUID(uuid) {
 		return nil, errors.Errorf("%q is not an Online DDL migration UUID", uuid)
 	}
 	db, err := p.shardDB(keyspaceName, shard, psdbconnect.TabletType_primary)
@@ -270,8 +268,7 @@ func (p mysqlClient) GetShardMigration(ctx context.Context, keyspaceName, shard,
 	ctx, cancel := context.WithTimeout(ctx, shardColumnOrderTimeout)
 	defer cancel()
 	target := keyspaceName + ":" + shard
-	// uuid is hexadecimal digits and underscores only (checked above).
-	rows, err := db.QueryContext(ctx, "show vitess_migrations like '"+uuid+"'")
+	rows, err := db.QueryContext(ctx, "show vitess_migrations like "+sqltypes.EncodeStringSQL(uuid))
 	if err != nil {
 		return nil, errors.Wrapf(err, "unable to read migration %s on shard %s", uuid, target)
 	}
@@ -294,36 +291,54 @@ func (p mysqlClient) GetShardMigration(ctx context.Context, keyspaceName, shard,
 	for i := range values {
 		dest[i] = &values[i]
 	}
-	var found []*OnlineDDLMigration
+	var found []shardMigrationRow
 	for rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
 			return nil, errors.Wrapf(err, "unable to read migration %s on shard %s", uuid, target)
 		}
-		// LIKE also matches a migration's context and status, and "_" is a
-		// wildcard: keep this migration's row for this shard only.
-		if values[index["migration_uuid"]].String != uuid || values[index["shard"]].String != shard {
-			continue
-		}
-		found = append(found, &OnlineDDLMigration{
-			UUID:      values[index["migration_uuid"]].String,
-			Table:     values[index["mysql_table"]].String,
-			Statement: values[index["migration_statement"]].String,
-			Status:    values[index["migration_status"]].String,
+		found = append(found, shardMigrationRow{
+			shard: values[index["shard"]].String,
+			migration: OnlineDDLMigration{
+				UUID:      values[index["migration_uuid"]].String,
+				Table:     values[index["mysql_table"]].String,
+				Statement: values[index["migration_statement"]].String,
+				Status:    values[index["migration_status"]].String,
+			},
 		})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, errors.Wrapf(err, "unable to read migration %s on shard %s", uuid, target)
 	}
-	switch len(found) {
-	case 0:
-		return nil, nil
-	case 1:
-		return found[0], nil
-	default:
-		return nil, errors.Errorf("unable to read migration %s on shard %s: %d rows", uuid, target, len(found))
-	}
+	m, err := pickShardMigration(found, shard, uuid)
+	return m, errors.Wrapf(err, "unable to read migration %s on shard %s", uuid, target)
 }
 
+// shardMigrationRow is one row of SHOW VITESS_MIGRATIONS.
+type shardMigrationRow struct {
+	shard     string
+	migration OnlineDDLMigration
+}
+
+// pickShardMigration returns the row of the migration uuid on shard, or nil
+// if there is none. SHOW VITESS_MIGRATIONS LIKE also matches a migration's
+// context and status, and "_" is a wildcard, so other rows can come back
+// with it. More than one row for the migration on the shard is an error.
+func pickShardMigration(rows []shardMigrationRow, shard, uuid string) (*OnlineDDLMigration, error) {
+	var found *OnlineDDLMigration
+	for i := range rows {
+		if rows[i].migration.UUID != uuid || rows[i].shard != shard {
+			continue
+		}
+		if found != nil {
+			return nil, errors.New("more than one row")
+		}
+		found = &rows[i].migration
+	}
+	return found, nil
+}
+
+// shardDB returns the connection pool targeted at keyspace:shard, opening it
+// on first use.
 func (p mysqlClient) shardDB(keyspaceName, shard string, tabletType psdbconnect.TabletType) (*sql.DB, error) {
 	if p.shards == nil {
 		return nil, errors.New("shard-targeted connections are not available")
