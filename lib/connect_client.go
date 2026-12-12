@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -198,11 +199,40 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 		return resumeCursor(), errors.Wrapf(stepOverErr, "PlanetScale VStream cannot continue incremental replication for table %s after a schema change (%s); "+
 			"run a Fivetran historical re-sync for this connection to recover", tableName, why)
 	}
+	// reconnect waits before Read reconnects after err, a transient error
+	// (see IsTransientStreamError) during stage. false once the reconnect
+	// budget is used up: Read then handles err as before. A done ctx is
+	// returned as the error.
+	retry := reconnectRetry{policy: defaultStreamReconnect}
+	reconnect := func(stage string, err error) (bool, error) {
+		delay, ok := retry.next()
+		if !ok {
+			logger.Warning(fmt.Sprintf("%sgiving up reconnecting the VStream after %d attempt(s) within %v (%s): %s",
+				preamble, retry.attempt, retry.policy.budget, stage, streamErrorSummary(err)))
+			return false, nil
+		}
+		logger.Info(fmt.Sprintf("%stransient VStream error (%s), reconnecting in %v (attempt %d): %s",
+			preamble, stage, delay, retry.attempt, streamErrorSummary(err)))
+		if sErr := retry.policy.sleep(ctx, delay); sErr != nil {
+			return false, sErr
+		}
+		return true, nil
+	}
 
 	for {
 		logger.Info(preamble + "peeking to see if there's any new rows")
 		latestCursorPosition, lcErr := p.getLatestCursorPosition(ctx, currentPosition.Shard, currentPosition.Keyspace, tableName, ps, tabletType)
 		if lcErr != nil {
+			if ctx.Err() == nil && IsTransientStreamError(lcErr) {
+				// For example vtgate restarting: check the position again.
+				again, wErr := reconnect("position check", lcErr)
+				if wErr != nil {
+					return resumeCursor(), wErr
+				}
+				if again {
+					continue
+				}
+			}
 			return currentSerializedCursor, errors.Wrap(lcErr, "Unable to get latest cursor position")
 		}
 
@@ -222,6 +252,7 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 		logger.Info(fmt.Sprintf(preamble+"syncing rows with cursor [%v]", currentPosition))
 
 		previousPosition := cloneTableCursor(currentPosition)
+		previousSerializedCursor := currentSerializedCursor
 		// No checkpoints from a reduced stream: Read checkpoints the cursor
 		// itself once the stream passed the verified schema change.
 		syncOnCursor := onCursor
@@ -235,6 +266,25 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 			if sErr != nil {
 				// if we failed to serialize here, we should bail.
 				return currentSerializedCursor, errors.Wrap(sErr, "unable to serialize current position")
+			}
+		}
+		if madeProgress {
+			retry.progressed()
+		}
+		if ctx.Err() == nil && IsTransientStreamError(err) {
+			// Reconnect from the last position the stream received. A
+			// reduced stream (stopAtDDL) reconnects as one: same columns,
+			// still no checkpoints, and resumeCursor still returns where it
+			// started; its rows are re-read if it does not get to the DDL.
+			again, wErr := reconnect("stream", err)
+			if wErr != nil {
+				return resumeCursor(), wErr
+			}
+			if again {
+				if resume := reconnectPosition(previousPosition, currentPosition); resume != currentPosition {
+					currentPosition, currentSerializedCursor = resume, previousSerializedCursor
+				}
+				continue
 			}
 		}
 		if errors.Is(err, errPassedSchemaChange) {
@@ -494,7 +544,7 @@ func (p connectClient) sync(ctx context.Context, logger DatabaseLogger, tableNam
 			)
 			tc, eventRecords, eventCopyCompleted, err = handleVStreamEvent(tableName, tc, event, fieldsByTable, onResult, onUpdate)
 			if err != nil {
-				return syncStartCursor, err
+				return syncStartCursor, &eventHandlingError{err: err}
 			}
 			recordsSinceCheckpoint += eventRecords
 			copyCompleted = copyCompleted || eventCopyCompleted
@@ -555,19 +605,43 @@ func (p connectClient) newVStreamClient(ctx context.Context, ps PlanetScaleSourc
 		return connectSyncCompatVStreamClient{client: client}, func() {}, nil
 	}
 
+	addr, tlsOption, extra := ps.Host, clientoptions.WithDefaultTLSConfig(), []clientoptions.ClientOption(nil)
+	if proxy := vtgateProxyAddr; proxy != "" {
+		// Integration tests only (SetVTGateProxyForIntegrationTest): the TCP
+		// connection goes to a local proxy that forwards it to ps.Host. TLS
+		// still verifies ps.Host, and the requests still name it.
+		tlsConfig := clientoptions.DefaultTLSConfig()
+		tlsConfig.ServerName = hostWithoutPort(ps.Host)
+		addr, tlsOption = proxy, clientoptions.WithTLSConfig(tlsConfig)
+		extra = append(extra, clientoptions.WithExtraDialOptions([]grpc.DialOption{grpc.WithAuthority(ps.Host)}))
+	}
 	conn, err := grpcclient.Dial(
-		ctx, ps.Host,
-		clientoptions.WithDefaultTLSConfig(),
-		clientoptions.WithCompression(true),
-		clientoptions.WithConnectionPool(1),
-		clientoptions.WithExtraCallOption(
-			auth.NewBasicAuth(ps.Username, ps.Password).CallOption(),
-		),
+		ctx, addr,
+		append([]clientoptions.ClientOption{
+			tlsOption,
+			clientoptions.WithCompression(true),
+			clientoptions.WithConnectionPool(1),
+			clientoptions.WithExtraCallOption(
+				auth.NewBasicAuth(ps.Username, ps.Password).CallOption(),
+			),
+		}, extra...)...,
 	)
 	if err != nil {
 		return nil, func() {}, err
 	}
 	return vtgateservicepb.NewVitessClient(conn), func() { _ = conn.Close() }, nil
+}
+
+// vtgateProxyAddr, if set, is a local TCP proxy to vtgate (integration tests
+// only, see SetVTGateProxyForIntegrationTest).
+var vtgateProxyAddr string
+
+// hostWithoutPort is host's name: "host" for "host:443" or "host".
+func hostWithoutPort(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	return host
 }
 
 type connectSyncCompatVStreamClient struct {

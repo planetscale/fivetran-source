@@ -528,6 +528,8 @@ func TestRead_TrackedStepOverReducedStreamDoesNotCheckpoint(t *testing.T) {
 // A reduced stream that vtgate ends early stops the read (ErrReadStoppedEarly)
 // with the cursor the reduced stream started from, not where it got to.
 func TestRead_TrackedStepOverEarlyStopKeepsStartCursor(t *testing.T) {
+	// With the reconnect budget used up (stream_reconnect_test.go has the reconnects).
+	withoutReconnects(t)
 	r := soRead(
 		t, soCtx(30), 25, soAll,
 		soErrStream(stepOverMissingColumn("added_col")),
