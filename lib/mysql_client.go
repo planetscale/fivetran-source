@@ -330,12 +330,17 @@ func pickShardMigration(rows []shardMigrationRow, shard, uuid string) (*OnlineDD
 			continue
 		}
 		if found != nil {
-			return nil, errors.New("more than one row")
+			return nil, ErrAmbiguousShardMigration
 		}
 		found = &rows[i].migration
 	}
 	return found, nil
 }
+
+// ErrAmbiguousShardMigration: SHOW VITESS_MIGRATIONS returned more than one
+// row for the migration on the shard. Asking again would not change that, so
+// the step-over is refused rather than retried.
+var ErrAmbiguousShardMigration = errors.New("more than one row for the migration on the shard")
 
 // shardDB returns the connection pool targeted at keyspace:shard, opening it
 // on first use.

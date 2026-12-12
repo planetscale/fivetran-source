@@ -2788,6 +2788,7 @@ func TestTrackedStepOverGatedOnTheDDL(t *testing.T) {
 		"cut-over of a migration that can't be read":    {onlineDDLCutOver, withMigration(nil, errors.New("online DDL is disabled")), false, true},
 		"cut-over of a migration that is still running": {onlineDDLCutOver, withMigration(running, nil), false, true},
 		"cut-over, migrations can never be read":        {onlineDDLCutOver, withMigration(nil, lib.ErrColumnOrderUnavailable), false, false},
+		"cut-over, two rows for the migration":          {onlineDDLCutOver, withMigration(nil, errors.Wrap(lib.ErrAmbiguousShardMigration, "unable to read migration")), false, false},
 		"direct add column":                             {"ALTER TABLE a_add_after ADD COLUMN c INT NULL", withMigration(nil, errors.New("not asked")), true, false},
 		"direct add column, instant":                    {"ALTER TABLE a_add_after ADD COLUMN c INT NULL, ALGORITHM=INSTANT", withMigration(nil, errors.New("not asked")), true, false},
 		"direct add column after another":               {"ALTER TABLE a_add_after ADD COLUMN c INT NULL AFTER a", withMigration(added, nil), false, false},

@@ -905,7 +905,9 @@ func stepOverCandidates(ctx context.Context, db *lib.ConnectClient, logger Seria
 // (lib.StepOverDDLBlocker). For an Online DDL cut-over, which looks the same
 // whatever the migration did, the migration's own statement is read from the
 // shard (SHOW VITESS_MIGRATIONS) and held to the same rule; a migration that
-// cannot be read gets no step-over.
+// is missing, failed or cancelled gets no step-over, and one that could not
+// be read or is not complete yet fails the table for this sync instead
+// (migrationStepOverBlocker).
 func trackedStepOver(ctx context.Context, db *lib.ConnectClient, psc *lib.PlanetScaleSource, logger Serializer, keyspace, table, shard string, r trackedRange, columns []string) (stepOver *lib.TrackedStepOver, retry string) {
 	if len(columns) == 0 || r.cursor == "" || r.verifiedTo == "" {
 		return nil, ""
@@ -950,6 +952,9 @@ func migrationStepOverBlocker(ctx context.Context, db *lib.ConnectClient, psc *l
 	migration, err := reader.ShardMigration(ctx, *psc, keyspace, shard, uuid)
 	if errors.Is(err, lib.ErrColumnOrderUnavailable) {
 		return fmt.Sprintf("the Online DDL migration %s of the cut-over cannot be read", uuid), ""
+	}
+	if errors.Is(err, lib.ErrAmbiguousShardMigration) {
+		return fmt.Sprintf("SHOW VITESS_MIGRATIONS returned more than one row for the Online DDL migration %s of the cut-over", uuid), ""
 	}
 	if err != nil {
 		return "", fmt.Sprintf("the Online DDL migration %s of the cut-over on shard %s could not be read (%v); the next sync checks it again", uuid, shard, err)

@@ -662,7 +662,7 @@ func TestPickShardMigration(t *testing.T) {
 	})
 	t.Run("two rows for the migration on the shard", func(t *testing.T) {
 		got, err := pickShardMigration([]shardMigrationRow{row("-80", uuid, "t"), row("-80", uuid, "t")}, "-80", uuid)
-		assert.Error(t, err)
+		assert.ErrorIs(t, err, ErrAmbiguousShardMigration)
 		assert.Nil(t, got)
 	})
 }
