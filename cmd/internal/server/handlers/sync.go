@@ -269,12 +269,30 @@ keyspaces:
 				}
 				if r, ok := trackedShards[shardName]; ok {
 					stepOver, retry := trackedStepOver(ctx, db, psc, logger, ks.SchemaName, table.TableName, shardName, r, stepOverColumns[shardName])
+					cur := state.Keyspaces[ks.SchemaName].Streams[stateKey].Shards[shardName]
+					if retry == "" {
+						cur.MigrationUnread = false
+					}
+					if retry != "" && cur.MigrationUnread {
+						// The second sync of this cursor that cannot tell: no
+						// step-over, so the read decides (the re-sync Task if the
+						// new column is not in the older events).
+						logger.Info(fmt.Sprintf("table %s:%s shard %s: %s; that is the second sync in a row, so a selected new column will not be stepped over", ks.SchemaName, table.TableName, shardName, retry))
+						stepOver, retry = nil, ""
+					}
 					if retry != "" {
 						// Not known yet whether the new column may be stepped
 						// over: reading now would end in the re-sync Task.
+						// Remembered on the cursor, like a suspected binlog
+						// expiration: the next sync does not wait again.
+						cur.MigrationUnread = true
+						if sErr := noteOutput(logger.State(*state)); sErr != nil {
+							return status.Error(codes.Internal, sErr.Error())
+						}
 						summary := logSkippedTable(logger, stateKey, errors.New(retry))
 						if firstErr == nil {
-							firstErr = status.Error(codes.Internal, fmt.Sprintf("failed to download rows for table : %s , error : %s", table.TableName, summary))
+							firstErr = status.Error(codes.Internal, fmt.Sprintf("failed to download rows for table : %s , error : %s "+
+								"(if the next sync cannot tell either, the new column is not stepped over)", table.TableName, summary))
 						}
 						break
 					}
@@ -725,6 +743,16 @@ func verifySchemaHistory(ctx context.Context, db *lib.ConnectClient, logger Seri
 		case err != nil:
 			return nil, shard, errors.Wrapf(err, "checking the schema history of table %s on shard %s after its column order changed (%s)", orderErr.Table, shard, orderErr.Reason)
 		}
+		if so := order.shards[shard]; history.Verdict == lib.SchemaHistoryUntracked && so != nil && so.live == nil {
+			// The shard was only scanned because its live order could not be
+			// read, and without the order nothing tells a column change from
+			// any other schema change on the table (an added index is
+			// untracked just the same). No Task and no finding on the cursor:
+			// the next sync decides with the order known.
+			streamState.Shards[shard].SchemaScan = resume
+			return nil, shard, errors.Errorf("the live column order of table %s on shard %s could not be read, and its schema history has a schema change without a schema version; "+
+				"the next sync checks it again", orderErr.Table, shard)
+		}
 		if history.Verdict == lib.SchemaHistoryUntracked {
 			// Only for a single schema change: the net change of several
 			// (for example a column added in the middle, dropped again, and
@@ -944,6 +972,8 @@ func trackedStepOver(ctx context.Context, db *lib.ConnectClient, psc *lib.Planet
 // marked complete yet, which the cut-over in the binary log precedes. The
 // table then fails this sync with a plain error and the next sync asks
 // again; refusing would cost a full re-sync for a column added at the end.
+// The caller waits one sync only (SerializedCursor.MigrationUnread). A user
+// that may not read migrations is refused at once: that does not go away.
 func migrationStepOverBlocker(ctx context.Context, db *lib.ConnectClient, psc *lib.PlanetScaleSource, keyspace, table, shard, uuid string) (why, retry string) {
 	reader, ok := (*db).(lib.ShardMigrationReader)
 	if !ok {
@@ -952,6 +982,9 @@ func migrationStepOverBlocker(ctx context.Context, db *lib.ConnectClient, psc *l
 	migration, err := reader.ShardMigration(ctx, *psc, keyspace, shard, uuid)
 	if errors.Is(err, lib.ErrColumnOrderUnavailable) {
 		return fmt.Sprintf("the Online DDL migration %s of the cut-over cannot be read", uuid), ""
+	}
+	if errors.Is(err, lib.ErrShardMigrationDenied) {
+		return fmt.Sprintf("the connection's user may not read the Online DDL migration %s of the cut-over on shard %s (SHOW VITESS_MIGRATIONS)", uuid, shard), ""
 	}
 	if errors.Is(err, lib.ErrAmbiguousShardMigration) {
 		return fmt.Sprintf("SHOW VITESS_MIGRATIONS returned more than one row for the Online DDL migration %s of the cut-over", uuid), ""

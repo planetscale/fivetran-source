@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/pkg/errors"
 	psdbconnect "github.com/planetscale/airbyte-source/proto/psdbconnect/v1alpha1"
 	"vitess.io/vitess/go/sqltypes"
@@ -270,6 +271,9 @@ func (p mysqlClient) GetShardMigration(ctx context.Context, keyspaceName, shard,
 	target := keyspaceName + ":" + shard
 	rows, err := db.QueryContext(ctx, "show vitess_migrations like "+sqltypes.EncodeStringSQL(uuid))
 	if err != nil {
+		if isAccessDenied(err) {
+			return nil, errors.Wrapf(ErrShardMigrationDenied, "unable to read migration %s on shard %s: %v", uuid, target, err)
+		}
 		return nil, errors.Wrapf(err, "unable to read migration %s on shard %s", uuid, target)
 	}
 	defer rows.Close()
@@ -335,6 +339,26 @@ func pickShardMigration(rows []shardMigrationRow, shard, uuid string) (*OnlineDD
 		found = &rows[i].migration
 	}
 	return found, nil
+}
+
+// ErrShardMigrationDenied: the connection's user may not run SHOW
+// VITESS_MIGRATIONS on the shard. Asking again would not change that, so the
+// step-over is refused rather than retried.
+var ErrShardMigrationDenied = errors.New("not allowed to read the migrations of the shard")
+
+// isAccessDenied reports whether err is MySQL refusing the statement for the
+// connection's user: access denied to the database (1044) or for the user
+// (1045), a command denied (1142), or a missing privilege (1227).
+func isAccessDenied(err error) bool {
+	var me *mysql.MySQLError
+	if !errors.As(err, &me) {
+		return false
+	}
+	switch me.Number {
+	case 1044, 1045, 1142, 1227:
+		return true
+	}
+	return false
 }
 
 // ErrAmbiguousShardMigration: SHOW VITESS_MIGRATIONS returned more than one

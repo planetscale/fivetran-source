@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/go-sql-driver/mysql"
+	"github.com/pkg/errors"
 	psdbconnect "github.com/planetscale/airbyte-source/proto/psdbconnect/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc"
@@ -83,6 +85,13 @@ func soRead(t *testing.T, ctx context.Context, stop int, columns []string, strea
 // Read looks it up.
 func soReadStops(t *testing.T, ctx context.Context, stop func() int, columns []string, streams ...*vstreamClientMock) soResult {
 	t.Helper()
+	return soReadOrder(t, ctx, stop, columns, nil, streams...)
+}
+
+// soReadOrder is soReadStops with the answer to a shard-targeted read of the
+// table's column order (nil: not available).
+func soReadOrder(t *testing.T, ctx context.Context, stop func() int, columns []string, order func() ([]string, error), streams ...*vstreamClientMock) soResult {
+	t.Helper()
 	var r soResult
 	ped := connectClient{}
 	vc := &vstreamConnectionMock{
@@ -107,6 +116,11 @@ func soReadStops(t *testing.T, ctx context.Context, stop func() int, columns []s
 		}
 		return cols, nil
 	})
+	if order != nil {
+		mysqlClient.(*TestMysqlClient).GetShardTableColumnOrderFn = func(ctx context.Context, keyspaceName, shard, tableName string, tabletType psdbconnect.TabletType) ([]string, error) {
+			return order()
+		}
+	}
 	ped.Mysql = &mysqlClient
 	sc, err := ped.Read(ctx, &dbLogger{}, PlanetScaleSource{Database: "connect-test"}, "customers", columns, spCursor(10),
 		func(res *sqltypes.Result, _ Operation) error {
@@ -665,4 +679,97 @@ func TestPickShardMigration(t *testing.T) {
 		assert.ErrorIs(t, err, ErrAmbiguousShardMigration)
 		assert.Nil(t, got)
 	})
+}
+
+// A shard that had not cut over when the sync handler read its order: the
+// selected new column is left out of its filter. The streams below are that
+// shard's: an old-layout write, a DDL on the table at position 12, and what
+// follows it.
+func soLeftOutCtx() context.Context {
+	return WithShardColumnOrder(context.Background(), ShardColumnOrder{Shard: "-", Columns: []string{"id", "name"}})
+}
+
+func soStreamWithDDLAt12(after ...*vtgatepb.VStreamResponse) *vstreamClientMock {
+	return &vstreamClientMock{responses: append([]*vtgatepb.VStreamResponse{
+		soEvents(soFields(soOldFields), soRows(soOldFields, soOldRow), soVGTID(11)),
+		soEvents(soVGTID(12), soDDL()),
+	}, after...)}
+}
+
+// The shard cuts over while it is read. The rows after the cut-over would go
+// out without the new column, and the next sync would start past the
+// cut-over with nothing to check: the read stops in front of the DDL, with
+// the cursor before it, so the next sync checks the schema change.
+func TestRead_StopsInFrontOfACutOverThatAddsALeftOutColumn(t *testing.T) {
+	asked := 0
+	r := soReadOrder(t, soLeftOutCtx(), func() int { return 20 }, soAll,
+		func() ([]string, error) { asked++; return soAll, nil },
+		// Must not be read: a write after the cut-over.
+		soStreamWithDDLAt12(soEvents(soFields(soNewFields), soRows(soNewFields, soNewRow), soVGTID(20))),
+	)
+	assert.ErrorIs(t, r.err, ErrReadStoppedEarly)
+	assert.Equal(t, []string{soReduced}, r.filters)
+	assert.Equal(t, 1, asked)
+	assert.Len(t, r.rows, 1, "only the write before the cut-over")
+	assert.Equal(t, sp(11), r.cursor, "the cursor in front of the DDL")
+	if assert.NotEmpty(t, r.checkpoints) {
+		assert.Equal(t, sp(11), r.checkpoints[len(r.checkpoints)-1], "the last checkpoint is in front of the DDL")
+	}
+}
+
+// The shard's order can't be read at the DDL: the read stops as well, it
+// cannot tell that the DDL did not add the column.
+func TestRead_StopsInFrontOfADDLWhenTheOrderCannotBeRead(t *testing.T) {
+	r := soReadOrder(t, soLeftOutCtx(), func() int { return 20 }, soAll,
+		func() ([]string, error) { return nil, errors.New("shard target not available") },
+		soStreamWithDDLAt12(soEvents(soFields(soNewFields), soRows(soNewFields, soNewRow), soVGTID(20))),
+	)
+	assert.ErrorIs(t, r.err, ErrReadStoppedEarly)
+	assert.Len(t, r.rows, 1)
+	assert.Equal(t, sp(11), r.cursor)
+}
+
+// Another schema change on the table (an index, say) while the shard still
+// lacks the column: nothing is lost, the read goes on. Stopping here would
+// stop every later sync in front of the same DDL.
+func TestRead_ADDLThatDoesNotAddTheLeftOutColumnIsReadThrough(t *testing.T) {
+	asked := 0
+	r := soReadOrder(t, soLeftOutCtx(), func() int { return 20 }, soAll,
+		func() ([]string, error) { asked++; return []string{"id", "name"}, nil },
+		soStreamWithDDLAt12(
+			soEvents(soFields(soOldFields), soRows(soOldFields, soOldRow), soVGTID(20)),
+			soEvents(soVGTID(21)),
+		),
+	)
+	assert.NoError(t, r.err)
+	assert.Equal(t, 1, asked)
+	assert.Len(t, r.rows, 2)
+	assert.NotEqual(t, sp(11), r.cursor)
+}
+
+// No selected column is left out: a DDL on the table is read through as
+// before, and the shard's order is not asked for.
+func TestRead_ADDLIsReadThroughWhenNoColumnIsLeftOut(t *testing.T) {
+	asked := 0
+	ctx := WithShardColumnOrder(context.Background(), ShardColumnOrder{Shard: "-", Columns: []string{"id", "name"}})
+	r := soReadOrder(t, ctx, func() int { return 20 }, []string{"id", "name"},
+		func() ([]string, error) { asked++; return soAll, nil },
+		soStreamWithDDLAt12(
+			soEvents(soFields(soOldFields), soRows(soOldFields, soOldRow), soVGTID(20)),
+			soEvents(soVGTID(21)),
+		),
+	)
+	assert.NoError(t, r.err)
+	assert.Zero(t, asked)
+	assert.Len(t, r.rows, 2)
+}
+
+// Access denied is the connection's user, not a passing error.
+func TestIsAccessDenied(t *testing.T) {
+	for _, n := range []uint16{1044, 1045, 1142, 1227} {
+		assert.True(t, isAccessDenied(errors.Wrap(&mysql.MySQLError{Number: n, Message: "denied"}, "query")), n)
+	}
+	assert.False(t, isAccessDenied(&mysql.MySQLError{Number: 1105, Message: "online DDL is disabled"}))
+	assert.False(t, isAccessDenied(errors.New("access denied")))
+	assert.False(t, isAccessDenied(context.DeadlineExceeded))
 }

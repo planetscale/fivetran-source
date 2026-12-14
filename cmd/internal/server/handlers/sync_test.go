@@ -1399,6 +1399,11 @@ func TestColumnOrderChangeSchemaHistoryMultiShard(t *testing.T) {
 			var readTables, scanned []string
 			db := lib.NewTestConnectClient(recordingReadFn(&readTables))
 			db.(*lib.TestConnectClient).ScanSchemaHistoryFn = scanByShard(tc.verdicts, nil, &scanned)
+			// Every shard's live order is known (an untracked verdict for a
+			// shard whose order could not be read is a plain error).
+			db.(*lib.TestConnectClient).ShardColumnOrderFn = shardOrders(map[string][]string{
+				"a_add_after/-40": historianLive, "a_add_after/40-80": historianLive, "a_add_after/80-": historianLive,
+			}, nil)
 			assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after")))
 			assert.Equal(t, tc.wantScanned, scanned)
 			slices.Sort(readTables)
@@ -2263,6 +2268,12 @@ type stepOverCase struct {
 	selected  []string
 	// calls records "details" and "scan" in call order
 	calls *[]string
+	// state: the state to sync with (and to look at afterwards); default a
+	// new one from positions
+	state *lib.SyncState
+	// keepCursor: the read returns no new cursor, so the shard keeps the
+	// cursor it had
+	keepCursor bool
 }
 
 // runStepOver syncs once and returns the TrackedStepOver each read of
@@ -2293,6 +2304,9 @@ func runStepOverErr(t *testing.T, c stepOverCase) (map[string]*lib.TrackedStepOv
 			} else {
 				got[cur.Shard] = nil
 			}
+		}
+		if c.keepCursor {
+			return nil, nil
 		}
 		return lib.TableCursorToSerializedCursor(&psdbconnect.TableCursor{Keyspace: cur.Keyspace, Shard: cur.Shard, Position: "MySQL56/" + tableName + ":1-40"})
 	})
@@ -2326,7 +2340,10 @@ func runStepOverErr(t *testing.T, c stepOverCase) (map[string]*lib.TrackedStepOv
 		}
 		return c.migration(shard, uuid)
 	}
-	state := historianTestState(t, historianSaved, c.positions)
+	state := c.state
+	if state == nil {
+		state = historianTestState(t, historianSaved, c.positions)
+	}
 	tl := historianTestLogger(c.live)
 	err := (&Sync{}).Handle(context.Background(), &lib.PlanetScaleSource{}, &db, tl, state, stepOverSelection(c.selected...))
 	return got, tl.tasks, err
@@ -2478,6 +2495,104 @@ func TestTrackedStepOverWaitsForTheMigration(t *testing.T) {
 			assert.Empty(t, got, "the table is not read")
 		})
 	}
+}
+
+// The wait is for one sync. The first sync that cannot tell marks the cursor;
+// if the next sync of that cursor cannot tell either (an error that does not
+// go away), the step-over is refused and the table is read, which ends in
+// the re-sync Task when the new column is not in the older events. A sync
+// that can tell clears the mark.
+func TestTrackedStepOverWaitsForTheMigrationOnce(t *testing.T) {
+	failing := func(string, string) (*lib.OnlineDDLMigration, error) {
+		return nil, errors.New("context deadline exceeded")
+	}
+	sync := func(state *lib.SyncState, migration func(string, string) (*lib.OnlineDDLMigration, error)) (map[string]*lib.TrackedStepOver, []string, error) {
+		return runStepOverErr(t, stepOverCase{
+			verdicts: map[string]lib.SchemaHistory{"-": trackedTo30}, live: stepOverLive,
+			details:   func(string) ([]lib.ColumnDetail, error) { return nullableDetails(stepOverLive), nil },
+			migration: migration, state: state,
+			// The shard keeps its cursor, so the mark on it stays visible.
+			keepCursor: true,
+		})
+	}
+	cursor := func(state *lib.SyncState) *lib.SerializedCursor {
+		return state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].Shards["-"]
+	}
+	t.Run("the second sync that cannot tell refuses", func(t *testing.T) {
+		state := historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
+		got, tasks, err := sync(state, failing)
+		assert.Error(t, err)
+		assert.Empty(t, tasks)
+		assert.Empty(t, got)
+		assert.True(t, cursor(state).MigrationUnread, "remembered on the cursor")
+
+		got, tasks, err = sync(state, failing)
+		assert.NoError(t, err)
+		assert.Empty(t, tasks)
+		v, read := got["-"]
+		assert.True(t, read, "the table is read")
+		assert.Nil(t, v, "without a step-over")
+	})
+	t.Run("a sync that can tell clears the mark", func(t *testing.T) {
+		state := historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
+		_, _, err := sync(state, failing)
+		assert.Error(t, err)
+		assert.True(t, cursor(state).MigrationUnread)
+
+		got, tasks, err := sync(state, addColumnMigration(nil))
+		assert.NoError(t, err)
+		assert.Empty(t, tasks)
+		assert.NotNil(t, got["-"], "stepped over")
+		assert.False(t, cursor(state).MigrationUnread)
+	})
+}
+
+// An untracked verdict says a schema change on the table has no schema
+// version, an added index included. For a shard that was only scanned because
+// its live order could not be read (a timeout during a reparent), that is no
+// reason for the enable-tracking Task: a plain error, nothing kept on the
+// cursor, and the next sync, with the order known and unchanged, reads the
+// table.
+func TestUntrackedVerdictForAnUnreadShardOrderIsNotATask(t *testing.T) {
+	psc := &lib.PlanetScaleSource{}
+	positions := map[string]string{"-80": "MySQL56/s1:1-10", "80-": "MySQL56/s2:1-10"}
+	state := &lib.SyncState{Keyspaces: map[string]lib.KeyspaceState{
+		"SalesDB": {Streams: map[string]lib.ShardStates{"SalesDB:a_add_after": streamWithProgress(t, historianSaved, positions)}},
+	}}
+	orderFails := true
+	var readTables, scanned []string
+	db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+	tcc := db.(*lib.TestConnectClient)
+	tcc.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+		if shard == "80-" && orderFails {
+			return nil, errors.New("context deadline exceeded")
+		}
+		return historianSaved, nil
+	}
+	finding := lib.SchemaHistory{
+		Verdict: lib.SchemaHistoryUntracked, DDL: "alter table a_add_after add key idx_a (a)", DDLCount: 1, Complete: true,
+		Progress: &lib.SchemaScanProgress{Position: "MySQL56/s2:1-20", Untracked: true, DDL: "alter table a_add_after add key idx_a (a)", DDLs: 1},
+	}
+	tcc.ScanSchemaHistoryFn = scanByShard(map[string]lib.SchemaHistory{"80-": finding}, nil, &scanned)
+
+	tl := historianTestLogger(historianSaved)
+	err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after"))
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "the next sync checks it again")
+	}
+	assert.Empty(t, tl.tasks)
+	assert.Equal(t, []string{"a_add_after/80-@MySQL56/s2:1-10"}, scanned)
+	assert.Empty(t, readTables)
+	assert.Nil(t, state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].Shards["80-"].SchemaScan, "no finding kept on the cursor")
+
+	// The next sync reads the order: unchanged, so no scan and no Task.
+	orderFails, scanned = false, nil
+	tl = historianTestLogger(historianSaved)
+	assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after")))
+	assert.Empty(t, tl.tasks)
+	assert.Empty(t, scanned)
+	slices.Sort(readTables)
+	assert.Equal(t, []string{"a_add_after/-80", "a_add_after/80-"}, readTables)
 }
 
 // The step-over belongs to the shard whose scan found the change tracked: a
@@ -2788,6 +2903,7 @@ func TestTrackedStepOverGatedOnTheDDL(t *testing.T) {
 		"cut-over of a migration that can't be read":    {onlineDDLCutOver, withMigration(nil, errors.New("online DDL is disabled")), false, true},
 		"cut-over of a migration that is still running": {onlineDDLCutOver, withMigration(running, nil), false, true},
 		"cut-over, migrations can never be read":        {onlineDDLCutOver, withMigration(nil, lib.ErrColumnOrderUnavailable), false, false},
+		"cut-over, the user may not read migrations":    {onlineDDLCutOver, withMigration(nil, errors.Wrap(lib.ErrShardMigrationDenied, "unable to read migration")), false, false},
 		"cut-over, two rows for the migration":          {onlineDDLCutOver, withMigration(nil, errors.Wrap(lib.ErrAmbiguousShardMigration, "unable to read migration")), false, false},
 		"direct add column":                             {"ALTER TABLE a_add_after ADD COLUMN c INT NULL", withMigration(nil, errors.New("not asked")), true, false},
 		"direct add column, instant":                    {"ALTER TABLE a_add_after ADD COLUMN c INT NULL, ALGORITHM=INSTANT", withMigration(nil, errors.New("not asked")), true, false},
