@@ -702,7 +702,8 @@ func soStreamWithDDLAt12(after ...*vtgatepb.VStreamResponse) *vstreamClientMock 
 // the cursor before it, so the next sync checks the schema change.
 func TestRead_StopsInFrontOfACutOverThatAddsALeftOutColumn(t *testing.T) {
 	asked := 0
-	r := soReadOrder(t, soLeftOutCtx(), func() int { return 20 }, soAll,
+	r := soReadOrder(
+		t, soLeftOutCtx(), func() int { return 20 }, soAll,
 		func() ([]string, error) { asked++; return soAll, nil },
 		// Must not be read: a write after the cut-over.
 		soStreamWithDDLAt12(soEvents(soFields(soNewFields), soRows(soNewFields, soNewRow), soVGTID(20))),
@@ -720,7 +721,8 @@ func TestRead_StopsInFrontOfACutOverThatAddsALeftOutColumn(t *testing.T) {
 // The shard's order can't be read at the DDL: the read stops as well, it
 // cannot tell that the DDL did not add the column.
 func TestRead_StopsInFrontOfADDLWhenTheOrderCannotBeRead(t *testing.T) {
-	r := soReadOrder(t, soLeftOutCtx(), func() int { return 20 }, soAll,
+	r := soReadOrder(
+		t, soLeftOutCtx(), func() int { return 20 }, soAll,
 		func() ([]string, error) { return nil, errors.New("shard target not available") },
 		soStreamWithDDLAt12(soEvents(soFields(soNewFields), soRows(soNewFields, soNewRow), soVGTID(20))),
 	)
@@ -734,7 +736,8 @@ func TestRead_StopsInFrontOfADDLWhenTheOrderCannotBeRead(t *testing.T) {
 // stop every later sync in front of the same DDL.
 func TestRead_ADDLThatDoesNotAddTheLeftOutColumnIsReadThrough(t *testing.T) {
 	asked := 0
-	r := soReadOrder(t, soLeftOutCtx(), func() int { return 20 }, soAll,
+	r := soReadOrder(
+		t, soLeftOutCtx(), func() int { return 20 }, soAll,
 		func() ([]string, error) { asked++; return []string{"id", "name"}, nil },
 		soStreamWithDDLAt12(
 			soEvents(soFields(soOldFields), soRows(soOldFields, soOldRow), soVGTID(20)),
@@ -752,7 +755,8 @@ func TestRead_ADDLThatDoesNotAddTheLeftOutColumnIsReadThrough(t *testing.T) {
 func TestRead_ADDLIsReadThroughWhenNoColumnIsLeftOut(t *testing.T) {
 	asked := 0
 	ctx := WithShardColumnOrder(context.Background(), ShardColumnOrder{Shard: "-", Columns: []string{"id", "name"}})
-	r := soReadOrder(t, ctx, func() int { return 20 }, []string{"id", "name"},
+	r := soReadOrder(
+		t, ctx, func() int { return 20 }, []string{"id", "name"},
 		func() ([]string, error) { asked++; return soAll, nil },
 		soStreamWithDDLAt12(
 			soEvents(soFields(soOldFields), soRows(soOldFields, soOldRow), soVGTID(20)),
