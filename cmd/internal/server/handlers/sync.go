@@ -268,7 +268,35 @@ keyspaces:
 					readCtx = lib.WithShardColumnOrder(readCtx, lib.ShardColumnOrder{Shard: shardName, Columns: so.live})
 				}
 				if r, ok := trackedShards[shardName]; ok {
-					if stepOver := trackedStepOver(ctx, db, psc, logger, ks.SchemaName, table.TableName, shardName, r, stepOverColumns[shardName]); stepOver != nil {
+					stepOver, retry := trackedStepOver(ctx, db, psc, logger, ks.SchemaName, table.TableName, shardName, r, stepOverColumns[shardName])
+					cur := state.Keyspaces[ks.SchemaName].Streams[stateKey].Shards[shardName]
+					if retry == "" {
+						cur.MigrationUnread = false
+					}
+					if retry != "" && cur.MigrationUnread {
+						// The second sync of this cursor that cannot tell: no
+						// step-over, so the read decides (the re-sync Task if the
+						// new column is not in the older events).
+						logger.Info(fmt.Sprintf("table %s:%s shard %s: %s; that is the second sync in a row, so a selected new column will not be stepped over", ks.SchemaName, table.TableName, shardName, retry))
+						stepOver, retry = nil, ""
+					}
+					if retry != "" {
+						// Not known yet whether the new column may be stepped
+						// over: reading now would end in the re-sync Task.
+						// Remembered on the cursor, like a suspected binlog
+						// expiration: the next sync does not wait again.
+						cur.MigrationUnread = true
+						if sErr := noteOutput(logger.State(*state)); sErr != nil {
+							return status.Error(codes.Internal, sErr.Error())
+						}
+						summary := logSkippedTable(logger, stateKey, errors.New(retry))
+						if firstErr == nil {
+							firstErr = status.Error(codes.Internal, fmt.Sprintf("failed to download rows for table : %s , error : %s "+
+								"(if the next sync cannot tell either, the new column is not stepped over)", table.TableName, summary))
+						}
+						break
+					}
+					if stepOver != nil {
 						readCtx = lib.WithTrackedStepOver(readCtx, *stepOver)
 					}
 				}
@@ -715,6 +743,16 @@ func verifySchemaHistory(ctx context.Context, db *lib.ConnectClient, logger Seri
 		case err != nil:
 			return nil, shard, errors.Wrapf(err, "checking the schema history of table %s on shard %s after its column order changed (%s)", orderErr.Table, shard, orderErr.Reason)
 		}
+		if so := order.shards[shard]; history.Verdict == lib.SchemaHistoryUntracked && so != nil && so.live == nil {
+			// The shard was only scanned because its live order could not be
+			// read, and without the order nothing tells a column change from
+			// any other schema change on the table (an added index is
+			// untracked just the same). No Task and no finding on the cursor:
+			// the next sync decides with the order known.
+			streamState.Shards[shard].SchemaScan = resume
+			return nil, shard, errors.Errorf("the live column order of table %s on shard %s could not be read, and its schema history has a schema change without a schema version; "+
+				"the next sync checks it again", orderErr.Table, shard)
+		}
 		if history.Verdict == lib.SchemaHistoryUntracked {
 			// Only for a single schema change: the net change of several
 			// (for example a column added in the middle, dropped again, and
@@ -895,45 +933,69 @@ func stepOverCandidates(ctx context.Context, db *lib.ConnectClient, logger Seria
 // (lib.StepOverDDLBlocker). For an Online DDL cut-over, which looks the same
 // whatever the migration did, the migration's own statement is read from the
 // shard (SHOW VITESS_MIGRATIONS) and held to the same rule; a migration that
-// cannot be read gets no step-over.
-func trackedStepOver(ctx context.Context, db *lib.ConnectClient, psc *lib.PlanetScaleSource, logger Serializer, keyspace, table, shard string, r trackedRange, columns []string) *lib.TrackedStepOver {
+// is missing, failed or cancelled gets no step-over, and one that could not
+// be read or is not complete yet fails the table for this sync instead
+// (migrationStepOverBlocker).
+func trackedStepOver(ctx context.Context, db *lib.ConnectClient, psc *lib.PlanetScaleSource, logger Serializer, keyspace, table, shard string, r trackedRange, columns []string) (stepOver *lib.TrackedStepOver, retry string) {
 	if len(columns) == 0 || r.cursor == "" || r.verifiedTo == "" {
-		return nil
+		return nil, ""
 	}
 	prefix := fmt.Sprintf("table %s:%s shard %s: ", keyspace, table, shard)
 	if r.ddls != 1 {
 		logger.Info(fmt.Sprintf("%sthe schema history check saw %d schema changes on the table; a selected new column will not be stepped over", prefix, r.ddls))
-		return nil
+		return nil, ""
 	}
 	// Column names alone cannot tell an added column from a renamed and
 	// re-added one: the statement must show a plain addition.
 	why, migrationUUID := lib.StepOverDDLBlocker(r.ddl, table)
 	if why == "" && migrationUUID != "" {
-		why = migrationStepOverBlocker(ctx, db, psc, keyspace, table, shard, migrationUUID)
+		if why, retry = migrationStepOverBlocker(ctx, db, psc, keyspace, table, shard, migrationUUID); retry != "" {
+			return nil, retry
+		}
 	}
 	if why != "" {
 		logger.Info(fmt.Sprintf("%s%s; a selected new column will not be stepped over", prefix, why))
-		return nil
+		return nil, ""
 	}
 	logger.Info(fmt.Sprintf("%snew column(s) %s may be left out of binlog events up to %s, written before the tracked schema change that added them",
 		prefix, strings.Join(columns, ","), r.verifiedTo))
-	return &lib.TrackedStepOver{Shard: shard, Cursor: r.cursor, VerifiedTo: r.verifiedTo, Columns: slices.Clone(columns)}
+	return &lib.TrackedStepOver{Shard: shard, Cursor: r.cursor, VerifiedTo: r.verifiedTo, Columns: slices.Clone(columns)}, ""
 }
 
 // migrationStepOverBlocker reads the Online DDL migration whose cut-over the
 // schema history scan saw from the shard, and returns why it must not be
 // stepped over (lib.StepOverMigrationBlocker), or "". A client that cannot
-// read migrations, or a failing read, is a blocker too.
-func migrationStepOverBlocker(ctx context.Context, db *lib.ConnectClient, psc *lib.PlanetScaleSource, keyspace, table, shard, uuid string) string {
+// read migrations is a blocker too.
+//
+// retry is set instead when that is not known yet: the read failed (a
+// timeout, a reparent of the shard's primary), or the migration is not
+// marked complete yet, which the cut-over in the binary log precedes. The
+// table then fails this sync with a plain error and the next sync asks
+// again; refusing would cost a full re-sync for a column added at the end.
+// The caller waits one sync only (SerializedCursor.MigrationUnread). A user
+// that may not read migrations is refused at once: that does not go away.
+func migrationStepOverBlocker(ctx context.Context, db *lib.ConnectClient, psc *lib.PlanetScaleSource, keyspace, table, shard, uuid string) (why, retry string) {
 	reader, ok := (*db).(lib.ShardMigrationReader)
 	if !ok {
-		return fmt.Sprintf("the Online DDL migration %s of the cut-over cannot be read", uuid)
+		return fmt.Sprintf("the Online DDL migration %s of the cut-over cannot be read", uuid), ""
 	}
 	migration, err := reader.ShardMigration(ctx, *psc, keyspace, shard, uuid)
-	if err != nil {
-		return fmt.Sprintf("the Online DDL migration %s of the cut-over could not be read (%v)", uuid, err)
+	if errors.Is(err, lib.ErrColumnOrderUnavailable) {
+		return fmt.Sprintf("the Online DDL migration %s of the cut-over cannot be read", uuid), ""
 	}
-	return lib.StepOverMigrationBlocker(migration, uuid, table)
+	if errors.Is(err, lib.ErrShardMigrationDenied) {
+		return fmt.Sprintf("the connection's user may not read the Online DDL migration %s of the cut-over on shard %s (SHOW VITESS_MIGRATIONS)", uuid, shard), ""
+	}
+	if errors.Is(err, lib.ErrAmbiguousShardMigration) {
+		return fmt.Sprintf("SHOW VITESS_MIGRATIONS returned more than one row for the Online DDL migration %s of the cut-over", uuid), ""
+	}
+	if err != nil {
+		return "", fmt.Sprintf("the Online DDL migration %s of the cut-over on shard %s could not be read (%v); the next sync checks it again", uuid, shard, err)
+	}
+	if lib.StepOverMigrationPending(migration, uuid, table) {
+		return "", fmt.Sprintf("the Online DDL migration %s of the cut-over on shard %s is %s, not complete yet; the next sync checks it again", uuid, shard, strings.ToLower(migration.Status))
+	}
+	return lib.StepOverMigrationBlocker(migration, uuid, table), ""
 }
 
 // pendingColumnOrder is a shard's live column order waiting to be saved.

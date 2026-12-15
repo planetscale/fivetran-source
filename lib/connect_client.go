@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -148,8 +149,13 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 	// The shard's own column order, when the sync handler checked it (see
 	// ShardColumnOrder); otherwise vtgate's information_schema, as before.
 	var existingColumns []string
+	// leftOut: selected columns the shard did not have when the sync handler
+	// read its order (during an Online DDL another shard can have cut over
+	// already).
+	var leftOut []string
 	if order, ok := shardColumnOrderFor(ctx, currentPosition.Shard); ok {
 		existingColumns = filterColumnsByOrder(columns, order)
+		leftOut = columnsNotIn(columns, existingColumns)
 		logger.Info(preamble + "filtering the selected columns against the shard's own column order")
 	} else {
 		existingColumns, err = p.filterExistingColumns(ctx, ps, tableName, columns)
@@ -219,6 +225,24 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 		return true, nil
 	}
 
+	// stopBeforeDDL: a schema change on the table reached the stream while
+	// the filter leaves a selected column out. If the shard has that column
+	// now, this was its cut-over: the rows after it would go out without the
+	// column, and the next sync, starting past the cut-over, would not see a
+	// schema change to check. The read stops in front of it instead.
+	var stopBeforeDDL func() bool
+	if len(leftOut) > 0 {
+		stopBeforeDDL = func() bool {
+			order, oErr := p.ShardColumnOrder(ctx, ps, currentPosition.Keyspace, currentPosition.Shard, tableName)
+			if oErr != nil {
+				logger.Warning(fmt.Sprintf("%sa schema change reached the stream while column(s) %s are left out, and the shard's column order could not be read (%v)",
+					preamble, strings.Join(leftOut, ","), oErr))
+				return true
+			}
+			return len(filterColumnsByOrder(leftOut, order)) > 0
+		}
+	}
+
 	for {
 		logger.Info(preamble + "peeking to see if there's any new rows")
 		latestCursorPosition, lcErr := p.getLatestCursorPosition(ctx, currentPosition.Shard, currentPosition.Keyspace, tableName, ps, tabletType)
@@ -259,7 +283,7 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 		if stopAtDDL {
 			syncOnCursor = nil
 		}
-		currentPosition, err = p.sync(ctx, logger, tableName, streamColumns, stopAtDDL, currentPosition, latestCursorPosition, ps, tabletType, readDuration, onResult, syncOnCursor, onUpdate)
+		currentPosition, err = p.sync(ctx, logger, tableName, streamColumns, stopAtDDL, stopBeforeDDL, currentPosition, latestCursorPosition, ps, tabletType, readDuration, onResult, syncOnCursor, onUpdate)
 		madeProgress := tableCursorMadeProgress(previousPosition, currentPosition)
 		if tableCursorHasProgress(currentPosition) {
 			currentSerializedCursor, sErr = TableCursorToSerializedCursor(currentPosition)
@@ -286,6 +310,21 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 				}
 				continue
 			}
+		}
+		if errors.Is(err, errSchemaChangeAhead) {
+			// currentPosition is the cursor in front of the schema change.
+			// It is checkpointed here, so that it replaces any checkpoint
+			// that already included the change. Not a complete read: the
+			// next sync finds the shard's order changed and checks the
+			// schema change like any other, from this cursor.
+			logger.Warning(fmt.Sprintf("%sthe shard now has column(s) %s, which this read left out: stopping in front of the schema change, with cursor [%v]; the next sync checks it",
+				preamble, strings.Join(leftOut, ","), currentPosition))
+			if onCursor != nil {
+				if cErr := onCursor(currentPosition); cErr != nil {
+					return currentSerializedCursor, status.Error(codes.Internal, "unable to serialize cursor")
+				}
+			}
+			return resumeCursor(), ErrReadStoppedEarly
 		}
 		if errors.Is(err, errPassedSchemaChange) {
 			// The reduced stream reached a DDL for the table; currentPosition
@@ -489,7 +528,7 @@ func (p connectClient) stepOverRefusal(s TrackedStepOver, column, position strin
 	return ""
 }
 
-func (p connectClient) sync(ctx context.Context, logger DatabaseLogger, tableName string, columns []string, stopAtDDL bool, tc *psdbconnect.TableCursor, stopPosition string, ps PlanetScaleSource, tabletType psdbconnect.TabletType, readDuration time.Duration, onResult OnResult, onCursor OnCursor, onUpdate OnUpdate) (*psdbconnect.TableCursor, error) {
+func (p connectClient) sync(ctx context.Context, logger DatabaseLogger, tableName string, columns []string, stopAtDDL bool, stopBeforeDDL func() bool, tc *psdbconnect.TableCursor, stopPosition string, ps PlanetScaleSource, tabletType psdbconnect.TabletType, readDuration time.Duration, onResult OnResult, onCursor OnCursor, onUpdate OnUpdate) (*psdbconnect.TableCursor, error) {
 	ctx, cancel := context.WithTimeout(ctx, readDuration)
 	defer cancel()
 
@@ -521,6 +560,9 @@ func (p connectClient) sync(ctx context.Context, logger DatabaseLogger, tableNam
 	recordsSinceCheckpoint := 0
 	lastCheckpoint := time.Now()
 	fieldsByTable := map[string][]*query.Field{}
+	// beforeVGTID is the cursor in front of the last VGTID event, kept only
+	// for stopBeforeDDL: a DDL's GTID arrives (as a VGTID) just before it.
+	var beforeVGTID *psdbconnect.TableCursor
 	for {
 		res, err := c.Recv()
 		if errors.Is(err, io.EOF) {
@@ -542,6 +584,25 @@ func (p connectClient) sync(ctx context.Context, logger DatabaseLogger, tableNam
 				eventRecords       int
 				eventCopyCompleted bool
 			)
+			if stopBeforeDDL != nil && !stopAtDDL {
+				switch event.Type {
+				case binlogdatapb.VEventType_VGTID:
+					beforeVGTID = cloneTableCursor(tc)
+				case binlogdatapb.VEventType_DDL:
+					// Not during a copy: its cursor also carries the last
+					// primary key, and a copy reads the table as it is now.
+					back := beforeVGTID
+					if back == nil {
+						back = syncStartCursor
+					}
+					if tc.LastKnownPk == nil && back.LastKnownPk == nil && back.Position != "" {
+						if stopBeforeDDL() {
+							logger.Info(fmt.Sprintf("%sDDL event: %q", preamble, event.Statement))
+							return back, errSchemaChangeAhead
+						}
+					}
+				}
+			}
 			tc, eventRecords, eventCopyCompleted, err = handleVStreamEvent(tableName, tc, event, fieldsByTable, onResult, onUpdate)
 			if err != nil {
 				return syncStartCursor, &eventHandlingError{err: err}
@@ -1427,6 +1488,22 @@ func IsVStreamSchemaIncompatibilityError(err error) bool {
 
 	return strings.Contains(message, "cannot use column names in vstream filter") ||
 		(strings.Contains(message, "column ") && strings.Contains(message, " not found in table "))
+}
+
+// errSchemaChangeAhead: sync stopped in front of a schema change on the
+// table, and returned the cursor before it (see stopBeforeDDL in Read).
+var errSchemaChangeAhead = errors.New("the vstream reached a schema change that adds a column the filter leaves out")
+
+// columnsNotIn returns the columns that are not in kept, compared without
+// case.
+func columnsNotIn(columns, kept []string) []string {
+	var out []string
+	for _, c := range columns {
+		if !slices.ContainsFunc(kept, func(k string) bool { return strings.EqualFold(k, c) }) {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // errStreamEnded: vtgate ended the VStream (io.EOF) before sync reached the

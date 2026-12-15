@@ -39,6 +39,7 @@ package handlers
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -335,6 +336,15 @@ func (e *e2eRun) runCase(t *testing.T, c e2eCase, table string) {
 	var wantLabels, wantOther, postInserts []string
 	wantLabels = append(wantLabels, e.insert(t, table, columns, "pre").label, e.insert(t, table, columns, "pre").label)
 	wantLabels = append(wantLabels, e.relabel(t, table, first, "pre"))
+	// Every shard needs a change from before the schema change. A shard
+	// without one has nothing older than the change to decode: it reads
+	// through, while the table still gets its Task from another shard.
+	for extra := 0; !e.everyShardHasLabel(t, table, "pre-%"); extra++ {
+		if extra == 32 {
+			t.Fatalf("no row on every shard of %s after %d more inserts", table, extra)
+		}
+		wantLabels = append(wantLabels, e.insert(t, table, columns, "pre").label)
+	}
 	wantOther = append(wantOther, e.insert(t, e.other, e2eBaseColumns, "pre").label)
 
 	for i, step := range c.steps {
@@ -470,6 +480,37 @@ func (e *e2eRun) relabel(t *testing.T, table string, row e2eRow, phase string) s
 }
 
 // waitColumns waits until every shard has want as the table's column order.
+// everyShardHasLabel reports whether every shard holds a row of the table
+// whose label matches the pattern. An unsharded keyspace has one shard, so
+// any row written there counts.
+func (e *e2eRun) everyShardHasLabel(t *testing.T, table, pattern string) bool {
+	t.Helper()
+	if len(e.shards) < 2 {
+		return true
+	}
+	ctx := context.Background()
+	conn, err := e.db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("shard connection: %v", err)
+	}
+	// The connection is left on a shard, so it must not go back to the pool.
+	defer conn.Raw(func(any) error { return driver.ErrBadConn })
+	for _, shard := range e.shards {
+		if _, err := conn.ExecContext(ctx, "use "+quoteIdent(e.psc.Database+":"+shard)); err != nil {
+			t.Fatalf("use shard %s: %v", shard, err)
+		}
+		var rows int
+		query := fmt.Sprintf("select count(*) from %s where label like '%s'", quoteIdent(table), pattern)
+		if err := conn.QueryRowContext(ctx, query).Scan(&rows); err != nil {
+			t.Fatalf("count rows on shard %s: %v", shard, err)
+		}
+		if rows == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (e *e2eRun) waitColumns(t *testing.T, table string, want []string) {
 	t.Helper()
 	ctx := context.Background()

@@ -81,6 +81,13 @@ type SerializedCursor struct {
 	// It lives on the cursor because it only describes this cursor: a new one
 	// (the shard's read moved on, or a reset) starts without it.
 	SchemaScan *SchemaScanProgress `json:"schema_scan,omitempty"`
+	// MigrationUnread is set when the last sync of this shard cursor could
+	// not tell whether a new column may be stepped over, because the Online
+	// DDL migration of the cut-over could not be read or was not complete
+	// yet. That sync fails with a plain error; if the next sync of the same
+	// cursor still cannot tell, the step-over is refused. Old state without
+	// the field parses as false, and older connector versions ignore it.
+	MigrationUnread bool `json:"migration_unread,omitempty"`
 }
 
 // SetBinlogExpirationError sets a binlog expiration error on the cursor
