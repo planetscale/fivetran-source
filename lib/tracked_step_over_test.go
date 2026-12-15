@@ -92,6 +92,12 @@ func soReadStops(t *testing.T, ctx context.Context, stop func() int, columns []s
 // table's column order (nil: not available).
 func soReadOrder(t *testing.T, ctx context.Context, stop func() int, columns []string, order func() ([]string, error), streams ...*vstreamClientMock) soResult {
 	t.Helper()
+	return soReadFrom(t, ctx, spCursor(10), stop, columns, order, streams...)
+}
+
+// soReadFrom is soReadOrder from the cursor start.
+func soReadFrom(t *testing.T, ctx context.Context, start *psdbconnect.TableCursor, stop func() int, columns []string, order func() ([]string, error), streams ...*vstreamClientMock) soResult {
+	t.Helper()
 	var r soResult
 	ped := connectClient{}
 	vc := &vstreamConnectionMock{
@@ -122,7 +128,7 @@ func soReadOrder(t *testing.T, ctx context.Context, stop func() int, columns []s
 		}
 	}
 	ped.Mysql = &mysqlClient
-	sc, err := ped.Read(ctx, &dbLogger{}, PlanetScaleSource{Database: "connect-test"}, "customers", columns, spCursor(10),
+	sc, err := ped.Read(ctx, &dbLogger{}, PlanetScaleSource{Database: "connect-test"}, "customers", columns, start,
 		func(res *sqltypes.Result, _ Operation) error {
 			r.rows = append(r.rows, res)
 			return nil
@@ -765,6 +771,69 @@ func TestRead_ADDLIsReadThroughWhenNoColumnIsLeftOut(t *testing.T) {
 	)
 	assert.NoError(t, r.err)
 	assert.Zero(t, asked)
+	assert.Len(t, r.rows, 2)
+}
+
+// A DDL that reaches a copy: the read does not stop there. A copy cursor also
+// carries the last primary key, and a copy reads the table as it is now, so
+// the shard's order is not asked for and the copy runs to its end. That holds
+// when the cursor on either side of the DDL's VGTID is a copy cursor.
+func TestRead_ADDLDuringACopyIsReadThroughWithAColumnLeftOut(t *testing.T) {
+	copyCursor := func(n int) *psdbconnect.TableCursor {
+		tc := spCursor(n)
+		tc.LastKnownPk = testLastKnownPK("42")
+		return tc
+	}
+	copyVGTID := func(n int) *binlogdatapb.VEvent { return vstreamVGtidEventFromCursor("customers", copyCursor(n)) }
+	for _, c := range []struct {
+		name          string
+		start         *psdbconnect.TableCursor
+		before, atDDL *binlogdatapb.VEvent
+	}{
+		{"in the middle of the copy", copyCursor(10), copyVGTID(11), copyVGTID(12)},
+		{"the DDL's VGTID is the first without a primary key", copyCursor(10), copyVGTID(11), soVGTID(12)},
+		{"the DDL's VGTID is the first with a primary key", spCursor(10), soVGTID(11), copyVGTID(12)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			asked := 0
+			r := soReadFrom(
+				t, soLeftOutCtx(), c.start, func() int { return 20 }, soAll,
+				func() ([]string, error) { asked++; return soAll, nil },
+				&vstreamClientMock{responses: []*vtgatepb.VStreamResponse{
+					soEvents(soFields(soOldFields), soRows(soOldFields, soOldRow), c.before),
+					soEvents(c.atDDL, soDDL()),
+					soEvents(soFields(soOldFields), soRows(soOldFields, soOldRow), soVGTID(20)),
+					soEvents(&binlogdatapb.VEvent{Type: binlogdatapb.VEventType_COPY_COMPLETED}),
+				}},
+			)
+			assert.NoError(t, r.err)
+			assert.Zero(t, asked, "the shard's order is not read during a copy")
+			assert.Len(t, r.rows, 2, "the rows on both sides of the DDL")
+			assert.Equal(t, sp(20), r.cursor)
+		})
+	}
+}
+
+// A reduced stream (tracked step-over of added_col) while another selected
+// column is left out as well: its DDL is the step-over's, which restarts with
+// the full filter from the DDL's position. It is not also a stop in front of
+// the DDL, whose checkpoint would be a position inside the reduced stream.
+func TestRead_ADDLInAReducedStreamIsTheStepOversWithAColumnLeftOut(t *testing.T) {
+	columns := []string{"id", "name", "added_col", "other_col"}
+	ctx := WithShardColumnOrder(soCtx(30), ShardColumnOrder{Shard: "-", Columns: soAll})
+	asked := 0
+	r := soReadOrder(
+		t, ctx, func() int { return 20 }, columns,
+		func() ([]string, error) { asked++; return columns, nil },
+		soErrStream(stepOverMissingColumn("added_col")),
+		soReducedToDDL(12),
+		soFullToStop(20),
+	)
+	assert.NoError(t, r.err)
+	assert.Equal(t, []string{soFull, soReduced, soFull}, r.filters)
+	assert.Equal(t, []string{sp(10), sp(10), sp(12)}, r.starts, "the full stream restarts at the DDL")
+	assert.Zero(t, asked, "the shard's order is not read in a reduced stream")
+	assert.NotContains(t, r.checkpoints, sp(11), "no checkpoint inside the reduced stream")
 	assert.Len(t, r.rows, 2)
 }
 
