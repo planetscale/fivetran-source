@@ -5,9 +5,9 @@ bin/*
 *.test
 *.out
 fivetran_sdk.v2/*
-server/*
+/server/*
 sources/*
 proto
 proto/*
 thirdparty/*
-server
+/server

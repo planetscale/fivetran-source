@@ -114,3 +114,83 @@ The default suite exercises:
 The stress suite repeats the burst pattern with configurable row counts and
 cycles. Add future scenarios as additional `TestIntegration...` tests in the
 same build-tagged package.
+
+## End-to-end schema change matrix
+
+`make test-e2e` runs `TestE2ESchemaChanges`: for every kind of schema change it
+syncs a table together with a bystander table, writes rows, applies the change
+as Vitess Online DDL, writes more rows and resumes from the saved state. Each
+case then has to end as expected: the table synced with every value under the
+right column name, or the expected re-sync Task was raised and the table's
+cursor did not move. The bystander table has to sync in every case.
+
+It uses the same credentials as the integration tests and only runs with
+`E2E=1` (set by the make target):
+
+```sh
+export E2E_KEYSPACE=fivetran_sharded   # default: DATABASE_NAME
+export E2E_TRACKER=on                  # the keyspace has track_schema_versions on; default: off
+export E2E_CASES=add_end,reorder       # default: all cases
+make test-e2e
+```
+
+Schema changes are applied in one of two ways:
+
+- **Direct Online DDL** (default): each `ALTER` runs on the connection with
+  `ddl_strategy = 'vitess'`. The branch must have safe migrations off. Only
+  this way runs the `rename_readd` case (a column renamed and its old name
+  added again in one `ALTER`), which a deploy request can't express.
+- **Deploy requests**: with `E2E_PS_ORG`, `E2E_PS_DATABASE` and `E2E_PS_BRANCH`
+  set, every schema change goes through a deploy request from a short-lived dev
+  branch into that branch, using the `pscale` CLI (and `mysql`, for
+  `pscale shell`). `pscale` uses its login, or a service token from
+  `PLANETSCALE_SERVICE_TOKEN_ID` and `PLANETSCALE_SERVICE_TOKEN`. Use this for
+  branches with safe migrations on. A full run takes about an hour per keyspace.
+  Without `DATABASE_*` or `PS_INTEGRATION_CONFIG`, the test creates a branch
+  password with `pscale` for the run (4 hour TTL) and deletes it afterwards, so
+  being logged in to `pscale` is all a local run needs:
+
+  ```sh
+  export E2E_PS_ORG=my-org E2E_PS_DATABASE=fivetran E2E_PS_BRANCH=main
+  make test-e2e
+  ```
+
+The tables have the `fs_e2e_` prefix and are dropped when the test ends, except
+`fs_e2e_placeholder`: with deploy requests it stays, because a deploy request
+that would leave the database without any table is rejected. If a
+run is interrupted, drop leftover `fs_e2e_%` tables (and, in a sharded
+keyspace, their VSchema entries and the `fs_e2e_hash` vindex) and delete
+leftover `fs-e2e-` dev branches.
+
+### In CI
+
+The `E2E` jobs in `.github/workflows/ci.yml` run the matrix against three
+keyspaces of one database, one at a time, because deploy requests queue per
+database:
+
+| keyspace | runs |
+|---|---|
+| `<database>_tracked` (sharded, `track_schema_versions` on) | pushes to `main`, pull requests with the `e2e` label, and when the workflow is started by hand |
+| `<database>` (unsharded) and `<database>_sharded`, both with the tracker off | only on request: pull requests with the `e2e-tracker-off` label, or the checkbox when starting the workflow by hand |
+
+The tracked keyspace is the one where the connector carries on after a schema
+change. With the tracker off it asks for the tracker and a re-sync, which
+changes less often and takes two more hours to run.
+
+The jobs use no stored secrets. `planetscale/auth-action` exchanges the job's
+GitHub OIDC token for a short-lived PlanetScale service token, and the test
+creates its own branch password with it. They are skipped until these
+repository variables are set:
+
+| variable | content |
+|---|---|
+| `E2E_PS_ORG` | PlanetScale organization that owns the OIDC trust and the database |
+| `E2E_PS_OIDC_TRUST` | ID of the OIDC trust for this repository |
+| `E2E_PS_DATABASE` | database name |
+| `E2E_PS_BRANCH` | production branch with safe migrations on (default `main`) |
+
+The OIDC trust's service token needs to: read the database and its branches,
+create and delete branches, connect to a branch (`pscale shell`), create and
+delete branch passwords on the production branch, read and update a keyspace's
+VSchema, and create, deploy and read deploy requests. Its lifetime has to cover
+one job (up to two hours).
