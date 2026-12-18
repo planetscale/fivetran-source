@@ -58,37 +58,162 @@ jobs:
             ${{ matrix.command }}
           '
 
+  # Integration tests (make test-integration-stress) against a throwaway
+  # PlanetScale development branch. The tests create their tables with plain
+  # CREATE TABLE and ALTER VSCHEMA, which development branches allow and
+  # production branches with safe migrations refuse ("direct DDL is disabled").
+  #
+  # It has no static secrets: planetscale/auth-action exchanges the job's
+  # GitHub OIDC token for a short-lived PlanetScale service token. With it the
+  # job creates a development branch off the database's production branch,
+  # creates a short-lived admin password on that branch, runs the tests and
+  # always deletes the branch at the end. It uses the e2e job's OIDC trust and
+  # database unless INTEGRATION_PS_DATABASE / INTEGRATION_PS_BRANCH are set.
+  # The parent branch needs an unsharded keyspace <database> and a sibling
+  # keyspace <database>_sharded with two shards; the development branch gets
+  # the same keyspaces.
+  #
+  # Until the OIDC variables are set, the job falls back to the old
+  # PS_INTEGRATION_DATABASE_* secrets (deprecated, to be removed once the OIDC
+  # path has run green), and without either it skips with a notice.
   integration-tests:
     name: Integration Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      id-token: write
+    # Every run has its own branch, so runs no longer share tables. Only a
+    # newer run of the same pull request (or ref) replaces a running one; the
+    # cleanup step still runs when a run is cancelled.
     concurrency:
-      group: integration-tests-${{ github.repository }}
-      cancel-in-progress: false
+      group: integration-tests-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    defaults:
+      run:
+        # -eo pipefail, so a failing pscale in a pipeline fails the step.
+        shell: bash
     env:
       DOCKER_BUILDKIT: "1"
-      DATABASE_HOST: ${{ secrets.PS_INTEGRATION_DATABASE_HOST }}
-      DATABASE_NAME: ${{ secrets.PS_INTEGRATION_DATABASE_NAME }}
-      DATABASE_SHARDED_NAME: ${{ format('{0}_sharded', secrets.PS_INTEGRATION_DATABASE_NAME) }}
       DATABASE_SHARDED_REQUIRED: "1"
-      DATABASE_USERNAME: ${{ secrets.PS_INTEGRATION_DATABASE_USERNAME }}
-      DATABASE_PASSWORD: ${{ secrets.PS_INTEGRATION_DATABASE_PASSWORD }}
+      PS_ORG: ${{ vars.E2E_PS_ORG }}
+      PS_OIDC_TRUST: ${{ vars.E2E_PS_OIDC_TRUST }}
+      PS_DATABASE: ${{ vars.INTEGRATION_PS_DATABASE || vars.E2E_PS_DATABASE }}
+      PS_PARENT_BRANCH: ${{ vars.INTEGRATION_PS_BRANCH || vars.E2E_PS_BRANCH || 'main' }}
+      # Unique per run and attempt; "fs-it-" marks branches this job may
+      # delete when an earlier run leaked one.
+      PS_BRANCH: fs-it-${{ github.run_id }}-${{ github.run_attempt }}
 
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-
-      - name: Verify integration secrets
+      - name: Choose credentials
+        id: mode
+        env:
+          STATIC_HOST: ${{ secrets.PS_INTEGRATION_DATABASE_HOST }}
+          STATIC_NAME: ${{ secrets.PS_INTEGRATION_DATABASE_NAME }}
+          STATIC_USERNAME: ${{ secrets.PS_INTEGRATION_DATABASE_USERNAME }}
+          STATIC_PASSWORD: ${{ secrets.PS_INTEGRATION_DATABASE_PASSWORD }}
         run: |
-          missing=0
-          for name in DATABASE_HOST DATABASE_NAME DATABASE_USERNAME DATABASE_PASSWORD; do
-            if [ -z "${!name}" ]; then
-              echo "::error::$name is not configured"
-              missing=1
-            fi
-          done
-          exit "$missing"
+          if [ -n "$PS_ORG" ] && [ -n "$PS_OIDC_TRUST" ] && [ -n "$PS_DATABASE" ]; then
+            echo "Using a throwaway development branch $PS_BRANCH off $PS_DATABASE/$PS_PARENT_BRANCH"
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          elif [ -n "$STATIC_HOST" ] && [ -n "$STATIC_NAME" ] && [ -n "$STATIC_USERNAME" ] && [ -n "$STATIC_PASSWORD" ]; then
+            echo "::warning::Integration tests use the deprecated PS_INTEGRATION_DATABASE_* secrets; set the OIDC repository variables (doc/integration-tests.md) and remove the secrets"
+            {
+              echo "DATABASE_HOST=$STATIC_HOST"
+              echo "DATABASE_NAME=$STATIC_NAME"
+              echo "DATABASE_SHARDED_NAME=${STATIC_NAME}_sharded"
+              echo "DATABASE_USERNAME=$STATIC_USERNAME"
+              echo "DATABASE_PASSWORD=$STATIC_PASSWORD"
+            } >> "$GITHUB_ENV"
+            echo "mode=static" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Integration tests skipped: set the repository variables E2E_PS_ORG, E2E_PS_OIDC_TRUST and E2E_PS_DATABASE (or INTEGRATION_PS_DATABASE), see doc/integration-tests.md"
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        if: steps.mode.outputs.mode != 'skip'
+        with:
+          persist-credentials: false
+
+      - uses: planetscale/setup-pscale-action@b6a50ee45b4b24944e1d8de6e57b3a5f6476a1af # v1
+        if: steps.mode.outputs.mode == 'oidc'
+
+      - uses: planetscale/auth-action@aa8f73f656f858eb798916ce2fe9769ab1ba0d76 # v1.0.0
+        id: planetscale-auth
+        if: steps.mode.outputs.mode == 'oidc'
+        with:
+          organization: ${{ vars.E2E_PS_ORG }}
+          oidc-trust: ${{ vars.E2E_PS_OIDC_TRUST }}
+
+      - name: Delete leaked integration branches
+        if: steps.mode.outputs.mode == 'oidc'
+        continue-on-error: true
+        env:
+          PLANETSCALE_SERVICE_TOKEN_ID: ${{ steps.planetscale-auth.outputs.service-token-id }}
+          PLANETSCALE_SERVICE_TOKEN: ${{ steps.planetscale-auth.outputs.service-token }}
+        run: |
+          # Branches this job created more than three hours ago (longer than
+          # any run) were left behind by a run that could not clean up.
+          pscale branch list "$PS_DATABASE" --org "$PS_ORG" --format json |
+            jq -r '.[]
+              | select(.name | startswith("fs-it-"))
+              | select((.created_at | sub("\\.[0-9]+"; "") | fromdateiso8601) < (now - 10800))
+              | .name' |
+            while read -r name; do
+              echo "Deleting leaked branch $name"
+              pscale branch delete "$PS_DATABASE" "$name" --org "$PS_ORG" --force ||
+                echo "::warning::Could not delete leaked branch $name"
+            done
+
+      - name: Create development branch
+        if: steps.mode.outputs.mode == 'oidc'
+        timeout-minutes: 20
+        env:
+          PLANETSCALE_SERVICE_TOKEN_ID: ${{ steps.planetscale-auth.outputs.service-token-id }}
+          PLANETSCALE_SERVICE_TOKEN: ${{ steps.planetscale-auth.outputs.service-token }}
+        run: |
+          started=$SECONDS
+          pscale branch create "$PS_DATABASE" "$PS_BRANCH" --from "$PS_PARENT_BRANCH" --wait --org "$PS_ORG"
+          echo "Branch $PS_BRANCH ready after $((SECONDS - started))s"
+
+          # The sharded tests need <database>_sharded with at least two
+          # shards; fail here rather than after the image build.
+          keyspace="${PS_DATABASE}_sharded"
+          shards=$(pscale keyspace show "$PS_DATABASE" "$PS_BRANCH" "$keyspace" --org "$PS_ORG" --format json | jq -r '.shards // 0')
+          echo "Keyspace $keyspace on $PS_BRANCH has $shards shard(s)"
+          if [ "$shards" -lt 2 ]; then
+            echo "::error::Keyspace $keyspace on the development branch has $shards shard(s); the sharded integration tests need two"
+            exit 1
+          fi
+
+      - name: Create branch password
+        if: steps.mode.outputs.mode == 'oidc'
+        env:
+          PLANETSCALE_SERVICE_TOKEN_ID: ${{ steps.planetscale-auth.outputs.service-token-id }}
+          PLANETSCALE_SERVICE_TOKEN: ${{ steps.planetscale-auth.outputs.service-token }}
+        run: |
+          # Deleted with the branch; the TTL covers the case where it is not.
+          response=$(pscale password create "$PS_DATABASE" "$PS_BRANCH" "$PS_BRANCH" --role admin --ttl 1h --org "$PS_ORG" --format json)
+          password=$(jq -r '.plain_text // empty' <<<"$response")
+          host=$(jq -r '.access_host_url // empty' <<<"$response")
+          username=$(jq -r '.username // empty' <<<"$response")
+          if [ -z "$password" ] || [ -z "$host" ] || [ -z "$username" ]; then
+            echo "::error::Could not read the branch password from pscale"
+            exit 1
+          fi
+          echo "::add-mask::$password"
+          {
+            echo "DATABASE_HOST=$host"
+            echo "DATABASE_NAME=$PS_DATABASE"
+            echo "DATABASE_SHARDED_NAME=${PS_DATABASE}_sharded"
+            echo "DATABASE_USERNAME=$username"
+            echo "DATABASE_PASSWORD=$password"
+          } >> "$GITHUB_ENV"
 
       - name: Run integration tests
+        if: steps.mode.outputs.mode != 'skip'
         run: |
           docker compose run --rm --build \
             -e DATABASE_HOST \
@@ -102,6 +227,26 @@ jobs:
 
               make test-integration-stress
             '
+
+      - name: Delete development branch
+        if: always() && steps.mode.outputs.mode == 'oidc' && steps.planetscale-auth.outputs.service-token != ''
+        env:
+          PLANETSCALE_SERVICE_TOKEN_ID: ${{ steps.planetscale-auth.outputs.service-token-id }}
+          PLANETSCALE_SERVICE_TOKEN: ${{ steps.planetscale-auth.outputs.service-token }}
+        run: |
+          if ! pscale branch show "$PS_DATABASE" "$PS_BRANCH" --org "$PS_ORG" >/dev/null 2>&1; then
+            echo "Branch $PS_BRANCH does not exist; nothing to delete"
+            exit 0
+          fi
+          for attempt in 1 2 3 4 5 6; do
+            if pscale branch delete "$PS_DATABASE" "$PS_BRANCH" --org "$PS_ORG" --force; then
+              exit 0
+            fi
+            echo "Delete attempt $attempt failed, retrying in 10s"
+            sleep 10
+          done
+          echo "::warning::Could not delete branch $PS_BRANCH; the next run deletes fs-it- branches older than three hours, or delete it by hand"
+          exit 1
 
   # End-to-end schema change matrix (make test-e2e): every schema change is a
   # deploy request into a PlanetScale database, so a run takes about an hour
