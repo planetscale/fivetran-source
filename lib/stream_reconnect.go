@@ -268,16 +268,14 @@ func tableCursorInCopy(tc *psdbconnect.TableCursor) bool {
 
 // reconnectPosition is the cursor a reconnect resumes from: the last one the
 // stream received (sync returns it), with the LastKnownPk during the copy.
-// Except a cursor that would turn a copy into a binlog stream: vttablet sends
-// the copy's snapshot GTID before the table's first rows, so during a copy a
-// cursor without a LastKnownPk does not say which rows were copied; the
-// reconnect then starts again where this stream started.
+// Except a cursor that would turn a copy into a binlog stream: during a copy
+// a cursor without a LastKnownPk does not say which rows were copied (sync
+// keeps the copy's snapshot GTID out of the cursor, see sync), so the
+// reconnect then starts again where this stream started. The same rule as
+// the checkpoint at the end of a read window (resumableAfterWindow).
 func reconnectPosition(start, reached *psdbconnect.TableCursor) *psdbconnect.TableCursor {
-	if !tableCursorHasProgress(reached) {
-		return start
+	if resumableAfterWindow(start, reached) {
+		return reached
 	}
-	if tableCursorInCopy(start) && reached.LastKnownPk == nil {
-		return start
-	}
-	return reached
+	return start
 }
