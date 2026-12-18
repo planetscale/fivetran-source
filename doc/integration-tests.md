@@ -36,17 +36,14 @@ export DATABASE_USE_REPLICA=false
 export DATABASE_SHARDED_NAME=fivetran_sharded
 ```
 
-The GitHub Actions `Integration Tests` job runs `make test-integration-stress`
-and reads credentials from these repository secrets:
+The tests create tables with plain `CREATE TABLE` and change the sharded
+keyspace's VSchema with `ALTER VSCHEMA`, so they need a branch that allows
+direct DDL: a development branch, or a branch with safe migrations off. On a
+branch with safe migrations on they fail with `direct DDL is disabled`.
 
-- `PS_INTEGRATION_DATABASE_HOST`
-- `PS_INTEGRATION_DATABASE_NAME`
-- `PS_INTEGRATION_DATABASE_USERNAME`
-- `PS_INTEGRATION_DATABASE_PASSWORD`
-
-CI expects a sibling sharded keyspace named `${DATABASE_NAME}_sharded`. It must
-have two shards so the suite can prove that VStream reads and checkpoints both
-shards. For example:
+The database needs an unsharded keyspace and a sibling sharded keyspace named
+`${DATABASE_NAME}_sharded`. It must have two shards so the suite can prove
+that VStream reads and checkpoints both shards. For example:
 
 ```sh
 pscale keyspace create <database> <branch> <database>_sharded \
@@ -58,6 +55,64 @@ pscale keyspace create <database> <branch> <database>_sharded \
 
 The sharded tests create their own tables in that keyspace and add a temporary
 `hash(id)` VSchema vindex for each table before writing rows.
+
+### On a throwaway development branch
+
+A development branch off a production branch gets the same keyspaces, so the
+simplest local setup is a development branch of your own, deleted when you are
+done (`keyspace show` should report two shards for `<database>_sharded`):
+
+```sh
+pscale branch create <database> fs-it-<you> --from main --wait --org <org>
+pscale keyspace show <database> fs-it-<you> <database>_sharded --org <org>
+pscale password create <database> fs-it-<you> fs-it-<you> \
+  --role admin --ttl 2h --format json --org <org>
+```
+
+Use `access_host_url`, `username` and `plain_text` from the password as
+`DATABASE_HOST`, `DATABASE_USERNAME` and `DATABASE_PASSWORD`, and the database
+name as `DATABASE_NAME`. When you are done:
+
+```sh
+pscale branch delete <database> fs-it-<you> --force --org <org>
+```
+
+## Integration Tests in CI
+
+The GitHub Actions `Integration Tests` job runs `make test-integration-stress`
+on a development branch of its own. It uses no stored secrets:
+
+1. `planetscale/auth-action` exchanges the job's GitHub OIDC token for a
+   short-lived PlanetScale service token.
+2. The job creates the development branch `fs-it-<run id>-<run attempt>` off
+   the parent branch with `pscale branch create --wait`, and checks that
+   `<database>_sharded` has two shards on it.
+3. It creates an admin password on that branch with a one hour TTL and
+   passes it to the tests as `DATABASE_*`.
+4. A final step deletes the branch, also when the tests fail or the run is
+   cancelled. A run that could not clean up leaves a branch behind; the next
+   run deletes `fs-it-` branches that are more than three hours old.
+
+Each run has its own branch, so runs do not share tables. Pull requests from
+forks skip the job, as they get no OIDC token for this repository.
+
+The job reads these repository variables, shared with the `E2E` jobs:
+
+| variable | content |
+|---|---|
+| `E2E_PS_ORG` | PlanetScale organization that owns the OIDC trust and the database |
+| `E2E_PS_OIDC_TRUST` | ID of the OIDC trust for this repository |
+| `E2E_PS_DATABASE` | database to branch from |
+| `E2E_PS_BRANCH` | parent branch (default `main`) |
+| `INTEGRATION_PS_DATABASE` | optional: a different database for the integration tests |
+| `INTEGRATION_PS_BRANCH` | optional: a different parent branch for the integration tests |
+
+The OIDC trust's service token additionally needs to create and delete
+development branches (`create_branch`, `delete_branch`), read branches and
+keyspaces (`read_branch`) and create passwords on development branches
+(`connect_branch`), and its lifetime has to cover one job (up to an hour).
+
+Without those variables set, the job is skipped with a notice.
 
 ## Running
 
@@ -89,7 +144,7 @@ export INTEGRATION_STRESS_CYCLES=5
 The tests create tables with the `fs_integration_` prefix and drop them during
 test cleanup. Use an empty disposable database or branch. If a run is
 interrupted, manually drop leftover `fs_integration_%` tables before the next
-run.
+run, or delete the throwaway branch.
 
 ## Coverage
 
