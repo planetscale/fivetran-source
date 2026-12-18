@@ -191,6 +191,14 @@ type rcResult struct {
 func rcRead(t *testing.T, ctx context.Context, start *psdbconnect.TableCursor, stop int, peekErr func(n int) error, streams ...*vstreamClientMock) rcResult {
 	t.Helper()
 	var r rcResult
+	rcReadInto(t, &r, ctx, start, stop, peekErr, streams...)
+	return r
+}
+
+// rcReadInto is rcRead recording into r, which the test can read while Read
+// runs (for example from a sleep).
+func rcReadInto(t *testing.T, r *rcResult, ctx context.Context, start *psdbconnect.TableCursor, stop int, peekErr func(n int) error, streams ...*vstreamClientMock) {
+	t.Helper()
 	ped := connectClient{}
 	vc := &vstreamConnectionMock{
 		vstreamFn: func(ctx context.Context, in *vtgatepb.VStreamRequest, opts ...grpc.CallOption) (vtgateservicepb.Vitess_VStreamClient, error) {
@@ -239,7 +247,6 @@ func rcRead(t *testing.T, ctx context.Context, start *psdbconnect.TableCursor, s
 	for _, m := range dbl.messages {
 		r.log = append(r.log, m.message)
 	}
-	return r
 }
 
 // rcStream sends responses, then fails with err (nil: io.EOF).
