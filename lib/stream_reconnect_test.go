@@ -528,6 +528,29 @@ func TestRead_ReconnectNeverResumesAFreshCopyAsABinlogStream(t *testing.T) {
 	assert.Equal(t, 1, r.rows)
 }
 
+func TestRead_ReconnectRewindClearsSnapshotCursorWhenNextStreamEndsEarly(t *testing.T) {
+	clock := withStreamReconnect(t, 2*time.Second)
+	fresh := &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test"}
+	r := rcRead(
+		t, context.Background(), fresh, 20, nil,
+		// vttablet sends the copy's snapshot GTID before the first rows, then
+		// the stream drops. Reconnect rewinds both currentPosition and
+		// currentSerializedCursor.
+		rcStream(status.Error(codes.Unavailable, errTransportClosing),
+			soEvents(rcCopyVGTID(15, ""), soFields(soOldFields))),
+		// The next stream ends immediately with no progress and uses up the
+		// reconnect budget: Read stops early without returning the snapshot
+		// cursor, which would otherwise turn the next sync into a binlog
+		// stream without copying the table.
+		rcStream(nil),
+	)
+	assert.ErrorIs(t, r.err, ErrReadStoppedEarly)
+	assert.Equal(t, []time.Duration{time.Second}, clock.sleeps)
+	require.Len(t, r.requests, 2)
+	assert.Equal(t, rcRequest{gtid: "", lastPK: "", filter: r.requests[0].filter}, r.requests[1], "the copy starts again")
+	assert.Nil(t, r.cursor, "rewound copy must not return the snapshot cursor")
+}
+
 func TestRead_TabletPickerTimeoutIsRetriedThenSuspected(t *testing.T) {
 	// rcRead reads from the primary.
 	picker := status.Error(codes.Canceled, strings.Replace(vstreamReplicaNotFoundErrorMessage, "REPLICA", "PRIMARY", 1))
