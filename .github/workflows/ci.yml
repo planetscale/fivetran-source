@@ -73,9 +73,7 @@ jobs:
   # keyspace <database>_sharded with two shards; the development branch gets
   # the same keyspaces.
   #
-  # Until the OIDC variables are set, the job falls back to the old
-  # PS_INTEGRATION_DATABASE_* secrets (deprecated, to be removed once the OIDC
-  # path has run green), and without either it skips with a notice.
+  # Without the OIDC variables set, the job skips with a notice.
   integration-tests:
     name: Integration Tests
     runs-on: ubuntu-latest
@@ -106,49 +104,34 @@ jobs:
       PS_BRANCH: fs-it-${{ github.run_id }}-${{ github.run_attempt }}
 
     steps:
-      - name: Choose credentials
-        id: mode
-        env:
-          STATIC_HOST: ${{ secrets.PS_INTEGRATION_DATABASE_HOST }}
-          STATIC_NAME: ${{ secrets.PS_INTEGRATION_DATABASE_NAME }}
-          STATIC_USERNAME: ${{ secrets.PS_INTEGRATION_DATABASE_USERNAME }}
-          STATIC_PASSWORD: ${{ secrets.PS_INTEGRATION_DATABASE_PASSWORD }}
+      - name: Check OIDC configuration
+        id: config
         run: |
           if [ -n "$PS_ORG" ] && [ -n "$PS_OIDC_TRUST" ] && [ -n "$PS_DATABASE" ]; then
             echo "Using a throwaway development branch $PS_BRANCH off $PS_DATABASE/$PS_PARENT_BRANCH"
-            echo "mode=oidc" >> "$GITHUB_OUTPUT"
-          elif [ -n "$STATIC_HOST" ] && [ -n "$STATIC_NAME" ] && [ -n "$STATIC_USERNAME" ] && [ -n "$STATIC_PASSWORD" ]; then
-            echo "::warning::Integration tests use the deprecated PS_INTEGRATION_DATABASE_* secrets; set the OIDC repository variables (doc/integration-tests.md) and remove the secrets"
-            {
-              echo "DATABASE_HOST=$STATIC_HOST"
-              echo "DATABASE_NAME=$STATIC_NAME"
-              echo "DATABASE_SHARDED_NAME=${STATIC_NAME}_sharded"
-              echo "DATABASE_USERNAME=$STATIC_USERNAME"
-              echo "DATABASE_PASSWORD=$STATIC_PASSWORD"
-            } >> "$GITHUB_ENV"
-            echo "mode=static" >> "$GITHUB_OUTPUT"
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::Integration tests skipped: set the repository variables E2E_PS_ORG, E2E_PS_OIDC_TRUST and E2E_PS_DATABASE (or INTEGRATION_PS_DATABASE), see doc/integration-tests.md"
-            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        if: steps.mode.outputs.mode != 'skip'
+        if: steps.config.outputs.enabled == 'true'
         with:
           persist-credentials: false
 
       - uses: planetscale/setup-pscale-action@b6a50ee45b4b24944e1d8de6e57b3a5f6476a1af # v1
-        if: steps.mode.outputs.mode == 'oidc'
+        if: steps.config.outputs.enabled == 'true'
 
       - uses: planetscale/auth-action@aa8f73f656f858eb798916ce2fe9769ab1ba0d76 # v1.0.0
         id: planetscale-auth
-        if: steps.mode.outputs.mode == 'oidc'
+        if: steps.config.outputs.enabled == 'true'
         with:
           organization: ${{ vars.E2E_PS_ORG }}
           oidc-trust: ${{ vars.E2E_PS_OIDC_TRUST }}
 
       - name: Delete leaked integration branches
-        if: steps.mode.outputs.mode == 'oidc'
+        if: steps.config.outputs.enabled == 'true'
         continue-on-error: true
         env:
           PLANETSCALE_SERVICE_TOKEN_ID: ${{ steps.planetscale-auth.outputs.service-token-id }}
@@ -168,7 +151,7 @@ jobs:
             done
 
       - name: Create development branch
-        if: steps.mode.outputs.mode == 'oidc'
+        if: steps.config.outputs.enabled == 'true'
         timeout-minutes: 20
         env:
           PLANETSCALE_SERVICE_TOKEN_ID: ${{ steps.planetscale-auth.outputs.service-token-id }}
@@ -189,7 +172,7 @@ jobs:
           fi
 
       - name: Create branch password
-        if: steps.mode.outputs.mode == 'oidc'
+        if: steps.config.outputs.enabled == 'true'
         env:
           PLANETSCALE_SERVICE_TOKEN_ID: ${{ steps.planetscale-auth.outputs.service-token-id }}
           PLANETSCALE_SERVICE_TOKEN: ${{ steps.planetscale-auth.outputs.service-token }}
@@ -213,7 +196,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Run integration tests
-        if: steps.mode.outputs.mode != 'skip'
+        if: steps.config.outputs.enabled == 'true'
         run: |
           docker compose run --rm --build \
             -e DATABASE_HOST \
@@ -229,7 +212,7 @@ jobs:
             '
 
       - name: Delete development branch
-        if: always() && steps.mode.outputs.mode == 'oidc' && steps.planetscale-auth.outputs.service-token != ''
+        if: always() && steps.config.outputs.enabled == 'true' && steps.planetscale-auth.outputs.service-token != ''
         env:
           PLANETSCALE_SERVICE_TOKEN_ID: ${{ steps.planetscale-auth.outputs.service-token-id }}
           PLANETSCALE_SERVICE_TOKEN: ${{ steps.planetscale-auth.outputs.service-token }}

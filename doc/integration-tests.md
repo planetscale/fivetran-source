@@ -112,11 +112,7 @@ development branches (`create_branch`, `delete_branch`), read branches and
 keyspaces (`read_branch`) and create passwords on development branches
 (`connect_branch`), and its lifetime has to cover one job (up to an hour).
 
-Until those variables are set, the job falls back to the deprecated
-repository secrets `PS_INTEGRATION_DATABASE_HOST`,
-`PS_INTEGRATION_DATABASE_NAME`, `PS_INTEGRATION_DATABASE_USERNAME` and
-`PS_INTEGRATION_DATABASE_PASSWORD` (a branch with safe migrations off), with a
-warning. Without either, it is skipped with a notice.
+Without those variables set, the job is skipped with a notice.
 
 ## Running
 
