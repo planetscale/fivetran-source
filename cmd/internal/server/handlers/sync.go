@@ -44,6 +44,8 @@ func (s *Sync) handle(ctx context.Context, psc *lib.PlanetScaleSource, db *lib.C
 	if db == nil {
 		return status.Error(codes.Internal, "database accessor has not been initialized")
 	}
+	// One reconnect budget per shard that stays down, not one per table.
+	ctx = lib.WithReconnectGiveUps(ctx)
 	// A table that fails must not hold up the other tables in the connection:
 	// remember the first error/Task, keep syncing the remaining tables, and
 	// report it after their progress has been checkpointed.
