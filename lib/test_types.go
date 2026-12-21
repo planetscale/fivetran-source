@@ -275,3 +275,10 @@ func (tcc *TestConnectClient) ShardMigration(ctx context.Context, ps PlanetScale
 func NewTestConnectClient(r ReadFunc) ConnectClient {
 	return &TestConnectClient{ReadFn: r}
 }
+
+// SameReconnectGiveUps reports whether a and b are contexts of the same sync
+// for Read's reconnects (see WithReconnectGiveUps). For tests of the callers.
+func SameReconnectGiveUps(a, b context.Context) bool {
+	ga, gb := reconnectGiveUpsFrom(a), reconnectGiveUpsFrom(b)
+	return ga != nil && ga == gb
+}
