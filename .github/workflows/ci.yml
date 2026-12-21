@@ -73,7 +73,8 @@ jobs:
   # keyspace <database>_sharded with two shards; the development branch gets
   # the same keyspaces.
   #
-  # Without the OIDC variables set, the job skips with a notice.
+  # Without the OIDC variables set, the job fails in this repository, so that
+  # it cannot pass without running a test. In a fork it skips with a notice.
   integration-tests:
     name: Integration Tests
     runs-on: ubuntu-latest
@@ -161,6 +162,7 @@ jobs:
             done
 
       - name: Create development branch
+        id: create-branch
         if: steps.config.outputs.enabled == 'true'
         timeout-minutes: 20
         env:
@@ -226,21 +228,36 @@ jobs:
         env:
           PLANETSCALE_SERVICE_TOKEN_ID: ${{ steps.planetscale-auth.outputs.service-token-id }}
           PLANETSCALE_SERVICE_TOKEN: ${{ steps.planetscale-auth.outputs.service-token }}
+          CREATE_OUTCOME: ${{ steps.create-branch.outcome }}
         run: |
-          # Only pscale's own "not found" means there is nothing to delete
-          # (the job failed before it created the branch). Any other failure,
-          # such as an API error or an expired service token, is retried and
-          # then fails the step: the branch may still be there.
+          # pscale reports "not found" for every 404 on the delete, and a 404
+          # can also mean that the service token may not delete the branch. So
+          # "not found" only means there is nothing to delete when the branch
+          # may not be there: the create step did not succeed, or an earlier
+          # attempt here failed after it may have deleted the branch. After a
+          # successful create, a first "not found" fails the step. Any other
+          # failure, such as an API error or an expired service token, is
+          # retried and then fails the step: the branch may still be there.
+          maybe_gone=false
+          if [ "$CREATE_OUTCOME" != "success" ]; then
+            maybe_gone=true
+          fi
           for attempt in 1 2 3 4 5 6; do
             if out=$(pscale branch delete "$PS_DATABASE" "$PS_BRANCH" --org "$PS_ORG" --force --format json 2>&1); then
               echo "Deleted branch $PS_BRANCH"
               exit 0
             fi
             if jq -e '.issues[]? | select(.code == "NOT_FOUND")' <<<"$out" >/dev/null 2>&1; then
-              echo "Branch $PS_BRANCH does not exist; nothing to delete"
-              exit 0
+              if [ "$maybe_gone" = true ]; then
+                echo "Branch $PS_BRANCH does not exist; nothing to delete"
+                exit 0
+              fi
+              echo "$out"
+              echo "::error::pscale could not find branch $PS_BRANCH, which this job created. Check that the OIDC trust may delete branches in $PS_DATABASE; the branch is probably still there"
+              exit 1
             fi
             echo "Delete attempt $attempt failed: $out"
+            maybe_gone=true
             sleep 10
           done
           echo "::warning::Could not delete branch $PS_BRANCH; a later run deletes this job's branches once they are older than three hours, or delete it by hand"
