@@ -160,12 +160,16 @@ func TestReconnectPosition(t *testing.T) {
 	binlog := spCursor(10)
 	copyAt := &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test", Position: sp(12), LastKnownPk: pk}
 
-	assert.Equal(t, spCursor(12), reconnectPosition(binlog, spCursor(12)), "binlog: where the stream got to")
-	assert.Equal(t, binlog, reconnectPosition(binlog, nil))
-	assert.Equal(t, copyAt, reconnectPosition(fresh, copyAt), "copy: with the LastKnownPk")
-	assert.Equal(t, fresh, reconnectPosition(fresh, spCursor(12)), "a fresh copy never resumes as a binlog stream")
-	assert.Equal(t, copyAt, reconnectPosition(copyAt, spCursor(15)), "a copy cursor never loses its LastKnownPk")
-	assert.Equal(t, fresh, reconnectPosition(fresh, fresh))
+	assert.Equal(t, spCursor(12), reconnectPosition(binlog, spCursor(12), false), "binlog: where the stream got to")
+	assert.Equal(t, binlog, reconnectPosition(binlog, nil, false))
+	assert.Equal(t, copyAt, reconnectPosition(fresh, copyAt, false), "copy: with the LastKnownPk")
+	assert.Equal(t, fresh, reconnectPosition(fresh, spCursor(12), false), "a fresh copy never resumes as a binlog stream")
+	assert.Equal(t, copyAt, reconnectPosition(copyAt, spCursor(15), false), "a copy cursor never loses its LastKnownPk")
+	assert.Equal(t, fresh, reconnectPosition(fresh, fresh, false))
+	// The copy completed in the stream: its position is a binlog cursor.
+	assert.Equal(t, spCursor(12), reconnectPosition(fresh, spCursor(12), true), "a fresh copy that completed")
+	assert.Equal(t, spCursor(15), reconnectPosition(copyAt, spCursor(15), true), "a resumed copy that completed")
+	assert.Equal(t, fresh, reconnectPosition(fresh, fresh, true), "no progress")
 }
 
 // rcRequest is one VStream Read opened (not the position checks).
@@ -191,6 +195,14 @@ type rcResult struct {
 func rcRead(t *testing.T, ctx context.Context, start *psdbconnect.TableCursor, stop int, peekErr func(n int) error, streams ...*vstreamClientMock) rcResult {
 	t.Helper()
 	var r rcResult
+	rcReadInto(t, &r, ctx, start, stop, peekErr, streams...)
+	return r
+}
+
+// rcReadInto is rcRead recording into r, which the test can read while Read
+// runs (for example from a sleep).
+func rcReadInto(t *testing.T, r *rcResult, ctx context.Context, start *psdbconnect.TableCursor, stop int, peekErr func(n int) error, streams ...*vstreamClientMock) {
+	t.Helper()
 	ped := connectClient{}
 	vc := &vstreamConnectionMock{
 		vstreamFn: func(ctx context.Context, in *vtgatepb.VStreamRequest, opts ...grpc.CallOption) (vtgateservicepb.Vitess_VStreamClient, error) {
@@ -239,7 +251,6 @@ func rcRead(t *testing.T, ctx context.Context, start *psdbconnect.TableCursor, s
 	for _, m := range dbl.messages {
 		r.log = append(r.log, m.message)
 	}
-	return r
 }
 
 // rcStream sends responses, then fails with err (nil: io.EOF).

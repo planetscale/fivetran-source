@@ -1407,9 +1407,12 @@ func TestSync_CheckpointsHistoricalCopyProgress(t *testing.T) {
 	assert.True(t, errors.Is(err, io.EOF))
 	assert.True(t, proto.Equal(afterStopCursor, returnedCursor))
 	assert.Equal(t, 2, rows)
-	if assert.Len(t, checkpoints, 2) {
+	// The copy progress, the end of the copy (the first cursor without the
+	// LastKnownPk), and the end of the stream.
+	if assert.Len(t, checkpoints, 3) {
 		assert.True(t, proto.Equal(copyCursor, checkpoints[0]))
-		assert.True(t, proto.Equal(afterStopCursor, checkpoints[1]))
+		assert.True(t, proto.Equal(stopCursor, checkpoints[1]))
+		assert.True(t, proto.Equal(afterStopCursor, checkpoints[2]))
 	}
 }
 
