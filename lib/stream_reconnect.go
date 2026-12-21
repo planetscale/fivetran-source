@@ -267,14 +267,16 @@ func tableCursorInCopy(tc *psdbconnect.TableCursor) bool {
 }
 
 // reconnectPosition is the cursor a reconnect resumes from: the last one the
-// stream received (sync returns it), with the LastKnownPk during the copy.
-// Except a cursor that would turn a copy into a binlog stream: during a copy
-// a cursor without a LastKnownPk does not say which rows were copied (sync
-// keeps the copy's snapshot GTID out of the cursor, see sync), so the
-// reconnect then starts again where this stream started. The same rule as
-// the checkpoint at the end of a read window (resumableAfterWindow).
-func reconnectPosition(start, reached *psdbconnect.TableCursor) *psdbconnect.TableCursor {
-	if resumableAfterWindow(start, reached) {
+// stream received (syncStream returns it), with the LastKnownPk during the
+// copy, and the binlog position once the copy completed in this stream
+// (copied), which is the cursor sync checkpointed then. Except a cursor that
+// would turn a copy into a binlog stream: during a copy a cursor without a
+// LastKnownPk does not say which rows were copied (sync keeps the copy's
+// snapshot GTID out of the cursor, see sync), so the reconnect then starts
+// again where this stream started. The same rule as the checkpoint at the
+// end of a read window (resumableAfterWindow).
+func reconnectPosition(start, reached *psdbconnect.TableCursor, copied bool) *psdbconnect.TableCursor {
+	if resumableAfterWindow(start, reached, copied) {
 		return reached
 	}
 	return start

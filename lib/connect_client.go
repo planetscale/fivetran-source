@@ -54,9 +54,15 @@ type BinlogExpirationRecorder interface {
 }
 
 // defaultCursorCheckpointInterval is the longest a stream goes without a
-// checkpoint while its cursor moves: Fivetran asks for a checkpoint at least
-// once an hour.
-const defaultCursorCheckpointInterval = time.Hour
+// checkpoint while its cursor moves. Fivetran asks for a checkpoint at least
+// once an hour. The interval restarts with every stream, and a stream lasts
+// one read window (up to maxReadWindow), so it has to be well below that to
+// ever pass inside a window.
+const defaultCursorCheckpointInterval = 10 * time.Minute
+
+// maxReadWindow is the longest Read lets one stream run before it checks the
+// current position again.
+const maxReadWindow = time.Hour
 
 var (
 	cursorCheckpointRows       = 1000
@@ -147,7 +153,6 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 
 	// Timeout tracking variables
 	consecutiveTimeouts := 0
-	const maxTimeout = 1 * time.Hour
 	const timeoutMultiplier = 2.8
 	backoffDuration := 10 * time.Second
 
@@ -304,7 +309,8 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 		if stopAtDDL {
 			syncOnCursor = nil
 		}
-		currentPosition, err = p.sync(ctx, logger, tableName, streamColumns, stopAtDDL, stopBeforeDDL, currentPosition, latestCursorPosition, ps, tabletType, readDuration, onResult, syncOnCursor, onUpdate)
+		var copied bool
+		currentPosition, copied, err = p.syncStream(ctx, logger, tableName, streamColumns, stopAtDDL, stopBeforeDDL, currentPosition, latestCursorPosition, ps, tabletType, readDuration, onResult, syncOnCursor, onUpdate)
 		madeProgress := tableCursorMadeProgress(previousPosition, currentPosition)
 		if tableCursorHasProgress(currentPosition) {
 			currentSerializedCursor, sErr = TableCursorToSerializedCursor(currentPosition)
@@ -325,7 +331,7 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 			// still no checkpoints, and resumeCursor still returns where it
 			// started; its rows are re-read if it does not get to the DDL.
 			rewound := false
-			if resume := reconnectPosition(previousPosition, currentPosition); resume != currentPosition {
+			if resume := reconnectPosition(previousPosition, currentPosition, copied); resume != currentPosition {
 				currentPosition, currentSerializedCursor, rewound = resume, previousSerializedCursor, true
 			}
 			if reconnectMadeProgress(previousPosition, currentPosition) {
@@ -478,8 +484,8 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 
 				newReadDuration := time.Duration(float64(readDuration) * timeoutMultiplier)
 				readDuration = func() time.Duration {
-					if newReadDuration > maxTimeout {
-						return maxTimeout
+					if newReadDuration > maxReadWindow {
+						return maxReadWindow
 					}
 					return newReadDuration
 				}()
@@ -489,7 +495,7 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 					// out (sync's own interval restarts with every window), if
 					// the cursor can be resumed from (see resumableAfterWindow).
 					// Not on a TrackedStepOver stream (see shouldCheckpointCursor).
-					if onCursor != nil && !stopAtDDL && resumableAfterWindow(previousPosition, currentPosition) {
+					if onCursor != nil && !stopAtDDL && resumableAfterWindow(previousPosition, currentPosition, copied) {
 						if cErr := onCursor(currentPosition); cErr != nil {
 							return resumeCursor(), status.Error(codes.Internal, "unable to serialize cursor")
 						}
@@ -583,6 +589,15 @@ func (p connectClient) stepOverRefusal(s TrackedStepOver, column, position strin
 }
 
 func (p connectClient) sync(ctx context.Context, logger DatabaseLogger, tableName string, columns []string, stopAtDDL bool, stopBeforeDDL func() bool, tc *psdbconnect.TableCursor, stopPosition string, ps PlanetScaleSource, tabletType psdbconnect.TabletType, readDuration time.Duration, onResult OnResult, onCursor OnCursor, onUpdate OnUpdate) (*psdbconnect.TableCursor, error) {
+	tc, _, err := p.syncStream(ctx, logger, tableName, columns, stopAtDDL, stopBeforeDDL, tc, stopPosition, ps, tabletType, readDuration, onResult, onCursor, onUpdate)
+	return tc, err
+}
+
+// syncStream is sync, and also reports whether the table's historical copy
+// completed in this stream (copied): the cursor it returns is then a binlog
+// position that a stream can resume from, although the stream started in the
+// copy.
+func (p connectClient) syncStream(ctx context.Context, logger DatabaseLogger, tableName string, columns []string, stopAtDDL bool, stopBeforeDDL func() bool, tc *psdbconnect.TableCursor, stopPosition string, ps PlanetScaleSource, tabletType psdbconnect.TabletType, readDuration time.Duration, onResult OnResult, onCursor OnCursor, onUpdate OnUpdate) (_ *psdbconnect.TableCursor, copied bool, _ error) {
 	ctx, cancel := context.WithTimeout(ctx, readDuration)
 	defer cancel()
 
@@ -596,7 +611,7 @@ func (p connectClient) sync(ctx context.Context, logger DatabaseLogger, tableNam
 
 	client, close, err = p.newVStreamClient(ctx, ps)
 	if err != nil {
-		return tc, err
+		return tc, copied, err
 	}
 	defer close()
 
@@ -606,7 +621,7 @@ func (p connectClient) sync(ctx context.Context, logger DatabaseLogger, tableNam
 
 	c, err := client.VStream(ctx, buildVStreamRequest(tableName, columns, tc, tabletType))
 	if err != nil {
-		return tc, err
+		return tc, copied, err
 	}
 
 	// stop when we've reached the well known stop position for this sync session.
@@ -632,12 +647,12 @@ func (p connectClient) sync(ctx context.Context, logger DatabaseLogger, tableNam
 			// That only completes the read if the cursor got to the stop
 			// position, out of the copy phase.
 			if watchForVgGtidChange && tc.LastKnownPk == nil {
-				return tc, io.EOF
+				return tc, copied, io.EOF
 			}
-			return tc, errStreamEnded
+			return tc, copied, errStreamEnded
 		}
 		if err != nil {
-			return tc, err
+			return tc, copied, err
 		}
 
 		copyCompleted := false
@@ -661,14 +676,14 @@ func (p connectClient) sync(ctx context.Context, logger DatabaseLogger, tableNam
 					if tc.LastKnownPk == nil && back.LastKnownPk == nil && back.Position != "" {
 						if stopBeforeDDL() {
 							logger.Info(fmt.Sprintf("%sDDL event: %q", preamble, event.Statement))
-							return back, errSchemaChangeAhead
+							return back, copied, errSchemaChangeAhead
 						}
 					}
 				}
 			}
 			next, eventRecords, eventCopyCompleted, err = handleVStreamEvent(tableName, tc, event, fieldsByTable, onResult, onUpdate)
 			if err != nil {
-				return syncStartCursor, &eventHandlingError{err: err}
+				return syncStartCursor, copied, &eventHandlingError{err: err}
 			}
 			if copying && event.GetType() == binlogdatapb.VEventType_VGTID && tc.GetLastKnownPk() == nil && next.GetLastKnownPk() == nil {
 				// vttablet sends the copy's snapshot GTID before the table's
@@ -680,7 +695,7 @@ func (p connectClient) sync(ctx context.Context, logger DatabaseLogger, tableNam
 				copyStart, next = next, tc
 			}
 			if copying && (eventCopyCompleted || copyCompletedByVGTID(event, tc, next)) {
-				copying, copyDone = false, true
+				copying, copyDone, copied = false, true, true
 				if eventCopyCompleted && tc.GetLastKnownPk() == nil && copyStart != nil {
 					// A copy that never reported a LastKnownPk (an empty
 					// table) is done: resume from its last VGTID.
@@ -706,7 +721,7 @@ func (p connectClient) sync(ctx context.Context, logger DatabaseLogger, tableNam
 				// The DDL's GTID arrives (as a VGTID) just before it, so tc
 				// already includes it. No checkpoint here: Read checks the
 				// position first.
-				return tc, errPassedSchemaChange
+				return tc, copied, errPassedSchemaChange
 			}
 		}
 
@@ -717,7 +732,7 @@ func (p connectClient) sync(ctx context.Context, logger DatabaseLogger, tableNam
 
 		if onCursor != nil && shouldCheckpointCursor(tc, checkpointed, recordsSinceCheckpoint, lastCheckpoint, stopAtDDL, copying, copyDone) {
 			if err := onCursor(tc); err != nil {
-				return tc, status.Error(codes.Internal, "unable to serialize cursor")
+				return tc, copied, status.Error(codes.Internal, "unable to serialize cursor")
 			}
 			recordsSinceCheckpoint = 0
 			lastCheckpoint = time.Now()
@@ -728,10 +743,10 @@ func (p connectClient) sync(ctx context.Context, logger DatabaseLogger, tableNam
 		if copyCompleted || (watchForVgGtidChange && tc.LastKnownPk == nil && tc.Position != stopPosition) {
 			if onCursor != nil && tableCursorMadeProgress(checkpointed, tc) {
 				if err := onCursor(tc); err != nil {
-					return tc, status.Error(codes.Internal, "unable to serialize cursor")
+					return tc, copied, status.Error(codes.Internal, "unable to serialize cursor")
 				}
 			}
-			return tc, io.EOF
+			return tc, copied, io.EOF
 		}
 	}
 }
@@ -1317,16 +1332,17 @@ func copyCompletedByVGTID(event *binlogdatapb.VEvent, prev, next *psdbconnect.Ta
 	return event.GetType() == binlogdatapb.VEventType_VGTID && prev.GetLastKnownPk() != nil && next.GetLastKnownPk() == nil
 }
 
-// resumableAfterWindow reports whether the cursor a read window that timed out
-// reached (end) can be checkpointed: a copy cursor, or a binlog position of a
-// window that started in the binlog phase. A window that started in the copy
-// and ended without a LastKnownPk is not: its copy finishing would have ended
-// the window (sync checkpoints that itself).
-func resumableAfterWindow(start, end *psdbconnect.TableCursor) bool {
+// resumableAfterWindow reports whether a stream can resume from the cursor a
+// stream that started at start reached (end): a copy cursor, a binlog position
+// of a stream that started in the binlog phase, or the binlog position of a
+// stream whose copy completed (copied, see syncStream). A stream that started
+// in the copy and ended without a LastKnownPk before its copy completed is
+// not: that cursor does not say which rows were copied.
+func resumableAfterWindow(start, end *psdbconnect.TableCursor, copied bool) bool {
 	if !tableCursorHasProgress(end) {
 		return false
 	}
-	return end.LastKnownPk != nil || !tableCursorInCopy(start)
+	return end.LastKnownPk != nil || !tableCursorInCopy(start) || copied
 }
 
 func cloneTableCursor(tc *psdbconnect.TableCursor) *psdbconnect.TableCursor {

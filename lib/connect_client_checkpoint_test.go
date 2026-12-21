@@ -73,11 +73,24 @@ func TestResumableAfterWindow(t *testing.T) {
 	moved := &psdbconnect.TableCursor{Shard: "-", Keyspace: "ks", Position: "B"}
 	copying := &psdbconnect.TableCursor{Shard: "-", Keyspace: "ks", Position: "A", LastKnownPk: testLastKnownPK("5")}
 	empty := &psdbconnect.TableCursor{Shard: "-", Keyspace: "ks"}
-	assert.True(t, resumableAfterWindow(binlog, moved), "binlog window")
-	assert.True(t, resumableAfterWindow(empty, copying), "copy window with a LastKnownPk")
-	assert.False(t, resumableAfterWindow(empty, moved), "copy window ended without a LastKnownPk")
-	assert.False(t, resumableAfterWindow(copying, moved), "copy window ended without a LastKnownPk")
-	assert.False(t, resumableAfterWindow(binlog, empty), "no progress")
+	assert.True(t, resumableAfterWindow(binlog, moved, false), "binlog window")
+	assert.True(t, resumableAfterWindow(empty, copying, false), "copy window with a LastKnownPk")
+	assert.False(t, resumableAfterWindow(empty, moved, false), "copy window ended without a LastKnownPk")
+	assert.False(t, resumableAfterWindow(copying, moved, false), "copy window ended without a LastKnownPk")
+	assert.False(t, resumableAfterWindow(binlog, empty, false), "no progress")
+	assert.True(t, resumableAfterWindow(empty, moved, true), "the copy completed in the window")
+	assert.True(t, resumableAfterWindow(copying, moved, true), "the copy completed in the window")
+	assert.False(t, resumableAfterWindow(empty, empty, true), "no progress")
+}
+
+// The interval checkpoint restarts with every stream, and a stream lasts one
+// read window at most: the default has to pass well inside the longest
+// window, or it never fires and the only checkpoint is the one at the end of
+// the window, which is later than Fivetran's hour.
+func TestDefaultCheckpointIntervalFitsInsideTheLongestReadWindow(t *testing.T) {
+	assert.Equal(t, defaultCursorCheckpointInterval, cursorCheckpointInterval)
+	assert.Positive(t, defaultCursorCheckpointInterval)
+	assert.LessOrEqual(t, 2*defaultCursorCheckpointInterval, maxReadWindow)
 }
 
 func replicationVGTID(position string) *binlogdatapb.VEvent {

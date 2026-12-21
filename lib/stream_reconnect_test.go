@@ -160,12 +160,16 @@ func TestReconnectPosition(t *testing.T) {
 	binlog := spCursor(10)
 	copyAt := &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test", Position: sp(12), LastKnownPk: pk}
 
-	assert.Equal(t, spCursor(12), reconnectPosition(binlog, spCursor(12)), "binlog: where the stream got to")
-	assert.Equal(t, binlog, reconnectPosition(binlog, nil))
-	assert.Equal(t, copyAt, reconnectPosition(fresh, copyAt), "copy: with the LastKnownPk")
-	assert.Equal(t, fresh, reconnectPosition(fresh, spCursor(12)), "a fresh copy never resumes as a binlog stream")
-	assert.Equal(t, copyAt, reconnectPosition(copyAt, spCursor(15)), "a copy cursor never loses its LastKnownPk")
-	assert.Equal(t, fresh, reconnectPosition(fresh, fresh))
+	assert.Equal(t, spCursor(12), reconnectPosition(binlog, spCursor(12), false), "binlog: where the stream got to")
+	assert.Equal(t, binlog, reconnectPosition(binlog, nil, false))
+	assert.Equal(t, copyAt, reconnectPosition(fresh, copyAt, false), "copy: with the LastKnownPk")
+	assert.Equal(t, fresh, reconnectPosition(fresh, spCursor(12), false), "a fresh copy never resumes as a binlog stream")
+	assert.Equal(t, copyAt, reconnectPosition(copyAt, spCursor(15), false), "a copy cursor never loses its LastKnownPk")
+	assert.Equal(t, fresh, reconnectPosition(fresh, fresh, false))
+	// The copy completed in the stream: its position is a binlog cursor.
+	assert.Equal(t, spCursor(12), reconnectPosition(fresh, spCursor(12), true), "a fresh copy that completed")
+	assert.Equal(t, spCursor(15), reconnectPosition(copyAt, spCursor(15), true), "a resumed copy that completed")
+	assert.Equal(t, fresh, reconnectPosition(fresh, fresh, true), "no progress")
 }
 
 // rcRequest is one VStream Read opened (not the position checks).

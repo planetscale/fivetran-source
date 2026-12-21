@@ -95,27 +95,92 @@ func TestRead_ReconnectDuringAFreshCopyNeverCheckpointsABinlogPosition(t *testin
 }
 
 // The copy completed (vtgate's VGTID without the table's LastKnownPk) but the
-// stream failed before COPY_COMPLETED: sync already checkpointed the
-// completed copy, while the reconnect resumes from where the stream started
-// (reconnectPosition is conservative), re-reading the copy's tail.
-func TestRead_ReconnectAfterTheCopyCompletedReReadsItsTail(t *testing.T) {
+// stream failed before COPY_COMPLETED: sync checkpointed the completed copy,
+// and the reconnect resumes from that position in the binlog. It does not go
+// back into the copy, which would move the saved state behind the checkpoint.
+func TestRead_ReconnectAfterTheCopyCompletedResumesInTheBinlog(t *testing.T) {
 	withStreamReconnect(t, time.Minute)
 	copyAt := &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test", Position: sp(15), LastKnownPk: testLastKnownPK("2")}
 	unavailable := status.Error(codes.Unavailable, errTransportClosing)
 	r := rcRead(
 		t, context.Background(), copyAt, 20, nil,
 		rcStream(unavailable, soEvents(soFields(soOldFields), rcRow(3), rcCopyVGTID(15, "3")), soEvents(rcCopyVGTID(15, ""))),
-		rcStream(
-			nil,
-			soEvents(soFields(soOldFields), rcRow(3), rcCopyVGTID(15, "3")),
-			soEvents(rcCopyVGTID(15, "")),
-			soEvents(&binlogdatapb.VEvent{Type: binlogdatapb.VEventType_COPY_COMPLETED}),
-		),
+		rcStream(nil, soEvents(soVGTID(20)), soEvents(soVGTID(21))),
 	)
 	require.NoError(t, r.err)
 	require.Len(t, r.requests, 2)
-	assert.Equal(t, "2", r.requests[1].lastPK)
+	assert.Equal(t, rcRequest{gtid: sp(15), lastPK: "", filter: r.requests[0].filter}, r.requests[1], "the binlog from the completed copy's position")
 	require.NotEmpty(t, r.checkpoints)
-	assert.Nil(t, r.checkpoints[0].LastKnownPk, "sync checkpointed the completed copy")
-	assert.Equal(t, sp(15), r.checkpoints[0].Position)
+	assert.Equal(t, 1, r.rows, "the copy's tail is not read again")
+	for _, c := range r.checkpoints {
+		assert.Nil(t, c.LastKnownPk, "no checkpoint goes back into the copy")
+	}
+	assert.Equal(t, sp(15), r.checkpoints[0].Position, "sync checkpointed the completed copy")
+	assert.Equal(t, sp(21), r.cursor.Position)
+}
+
+// The same for a Read that started the copy itself: going back to where the
+// stream started would copy the whole table again at a new snapshot, without
+// a truncate, so a row deleted between the two snapshots would stay in the
+// destination.
+func TestRead_ReconnectAfterAFreshCopyCompletedDoesNotCopyTheTableAgain(t *testing.T) {
+	withStreamReconnect(t, time.Minute)
+	fresh := &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test"}
+	unavailable := status.Error(codes.Unavailable, errTransportClosing)
+	r := rcRead(
+		t, context.Background(), fresh, 20, nil,
+		rcStream(unavailable,
+			soEvents(rcCopyVGTID(15, ""), soFields(soOldFields), rcRow(1), rcRow(2), rcCopyVGTID(15, "2")),
+			soEvents(rcCopyVGTID(15, ""))),
+		rcStream(nil, soEvents(soVGTID(20)), soEvents(soVGTID(21))),
+	)
+	require.NoError(t, r.err)
+	require.Len(t, r.requests, 2)
+	assert.Equal(t, rcRequest{gtid: sp(15), lastPK: "", filter: r.requests[0].filter}, r.requests[1], "not a new copy")
+	assert.Equal(t, 2, r.rows)
+	assert.Equal(t, sp(21), r.cursor.Position)
+}
+
+// A copy that is cut while it still has rows to copy goes on from its last
+// LastKnownPk, as before.
+func TestRead_ReconnectBeforeTheCopyCompletedResumesTheCopy(t *testing.T) {
+	withStreamReconnect(t, time.Minute)
+	fresh := &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test"}
+	unavailable := status.Error(codes.Unavailable, errTransportClosing)
+	r := rcRead(
+		t, context.Background(), fresh, 20, nil,
+		rcStream(unavailable, soEvents(rcCopyVGTID(15, ""), soFields(soOldFields), rcRow(1), rcRow(2), rcCopyVGTID(15, "2"))),
+		rcStream(nil,
+			soEvents(soFields(soOldFields), rcRow(3), rcCopyVGTID(15, "3")),
+			soEvents(rcCopyVGTID(15, "")),
+			soEvents(&binlogdatapb.VEvent{Type: binlogdatapb.VEventType_COPY_COMPLETED})),
+	)
+	require.NoError(t, r.err)
+	require.Len(t, r.requests, 2)
+	assert.Equal(t, rcRequest{gtid: sp(15), lastPK: "2", filter: r.requests[0].filter}, r.requests[1])
+	assert.Equal(t, 3, r.rows)
+}
+
+// A read window in which the copy completed, and that then times out further
+// on in the binlog: the position it reached is checkpointed like that of any
+// other window, and the next window goes on from it.
+func TestRead_AWindowThatCompletedTheCopyCheckpointsWhereItGotTo(t *testing.T) {
+	withStreamReconnect(t, time.Minute)
+	copyAt := &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test", Position: sp(15), LastKnownPk: testLastKnownPK("2")}
+	r := rcRead(
+		t, context.Background(), copyAt, 20, nil,
+		rcStream(status.Error(codes.DeadlineExceeded, "context deadline exceeded"),
+			soEvents(soFields(soOldFields), rcRow(3), rcCopyVGTID(15, "3")),
+			soEvents(rcCopyVGTID(15, "")),
+			soEvents(soVGTID(17))),
+		rcStream(nil, soEvents(soVGTID(20)), soEvents(soVGTID(21))),
+	)
+	require.NoError(t, r.err)
+	require.Len(t, r.requests, 2)
+	assert.Equal(t, rcRequest{gtid: sp(17), lastPK: "", filter: r.requests[0].filter}, r.requests[1])
+	var positions []string
+	for _, c := range r.checkpoints {
+		positions = append(positions, c.Position)
+	}
+	assert.Contains(t, positions, sp(17), "the window's end")
 }
