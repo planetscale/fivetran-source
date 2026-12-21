@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	psdbconnect "github.com/planetscale/airbyte-source/proto/psdbconnect/v1alpha1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
@@ -191,6 +193,71 @@ func streamErrorSummary(err error) string {
 		msg = string(r[:maxVStreamErrorReasonLength]) + "…"
 	}
 	return fmt.Sprintf("%s: %s", s.Code(), msg)
+}
+
+// reconnectMadeProgress reports whether a stream that started at start left
+// the reconnect something to keep: resume is reconnectPosition's cursor.
+// During the copy only a new LastKnownPk counts. The position alone also
+// moves while the copy catches up with the binlog, without a row copied.
+func reconnectMadeProgress(start, resume *psdbconnect.TableCursor) bool {
+	if tableCursorInCopy(start) && resume.GetLastKnownPk() != nil {
+		return !proto.Equal(start.GetLastKnownPk(), resume.GetLastKnownPk())
+	}
+	return tableCursorMadeProgress(start, resume)
+}
+
+// reconnectGiveUps are the shards a Read of this sync gave up reconnecting
+// to. The reconnect budget is per Read, and a shard that is down for longer
+// than the budget is down for every table: without this, each of them would
+// wait out its own budget before it is skipped.
+type reconnectGiveUps struct {
+	mu     sync.Mutex
+	shards map[string]struct{}
+}
+
+type reconnectGiveUpsKey struct{}
+
+// WithReconnectGiveUps returns a context for one sync: once a Read gives up
+// reconnecting to a shard, the later Reads with this context do not reconnect
+// to that shard (they fail as they did before reconnects existed), until a
+// stream on it makes progress again.
+func WithReconnectGiveUps(ctx context.Context) context.Context {
+	return context.WithValue(ctx, reconnectGiveUpsKey{}, &reconnectGiveUps{shards: map[string]struct{}{}})
+}
+
+// reconnectGiveUpsFrom returns the sync's give-ups, nil (no memory between
+// Reads) without WithReconnectGiveUps.
+func reconnectGiveUpsFrom(ctx context.Context) *reconnectGiveUps {
+	g, _ := ctx.Value(reconnectGiveUpsKey{}).(*reconnectGiveUps)
+	return g
+}
+
+func (g *reconnectGiveUps) has(keyspace, shard string) bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	_, ok := g.shards[keyspace+"/"+shard]
+	return ok
+}
+
+func (g *reconnectGiveUps) add(keyspace, shard string) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.shards[keyspace+"/"+shard] = struct{}{}
+}
+
+func (g *reconnectGiveUps) remove(keyspace, shard string) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.shards, keyspace+"/"+shard)
 }
 
 // tableCursorInCopy reports whether a stream that starts at tc copies the

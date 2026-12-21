@@ -401,6 +401,23 @@ func TestRead_ReconnectBudgetResetsAfterProgress(t *testing.T) {
 	// Without the reset the 10s budget would be used up after 1+2+1+2+4s.
 }
 
+// Progress in a read window that ends in its timeout (not a transient error)
+// starts a new budget as well.
+func TestRead_ReconnectBudgetResetsAfterAProgressingReadWindow(t *testing.T) {
+	clock := withStreamReconnect(t, 4*time.Second)
+	unavailable := status.Error(codes.Unavailable, errTransportClosing)
+	r := rcRead(
+		t, context.Background(), spCursor(10), 20, nil,
+		soErrStream(unavailable), // 1s
+		soErrStream(unavailable), // 2s
+		rcStream(status.Error(codes.DeadlineExceeded, "context deadline exceeded"), soEvents(soVGTID(12))),
+		soErrStream(unavailable), // 1s again; 4s would be past the budget
+		rcStream(nil, soEvents(soVGTID(20)), soEvents(soVGTID(21))),
+	)
+	require.NoError(t, r.err)
+	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, time.Second}, clock.sleeps)
+}
+
 func TestRead_NonTransientErrorsAreNotRetried(t *testing.T) {
 	for _, err := range []error{
 		status.Error(codes.Unknown, "vstream ended unexpectedly"),
@@ -549,6 +566,195 @@ func TestRead_ReconnectRewindClearsSnapshotCursorWhenNextStreamEndsEarly(t *test
 	require.Len(t, r.requests, 2)
 	assert.Equal(t, rcRequest{gtid: "", lastPK: "", filter: r.requests[0].filter}, r.requests[1], "the copy starts again")
 	assert.Nil(t, r.cursor, "rewound copy must not return the snapshot cursor")
+}
+
+// A fresh copy that is cut after the snapshot VGTID and before its first
+// LastKnownPk, every time: the cursor moved in each stream, but the reconnect
+// starts the copy again, so nothing was kept. That is not progress: the
+// budget runs out, and Read gives up with the cursor it started from.
+func TestRead_ReconnectBudgetIsNotResetByACopyThatStartsAgain(t *testing.T) {
+	fresh := &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test"}
+	cut := func(err error) []*vstreamClientMock {
+		var streams []*vstreamClientMock
+		for i := 0; i < 40; i++ {
+			streams = append(streams, rcStream(err, soEvents(rcCopyVGTID(15, ""), soFields(soOldFields), rcRow(1))))
+		}
+		return streams
+	}
+	t.Run("the stream fails", func(t *testing.T) {
+		clock := withStreamReconnect(t, 10*time.Second)
+		unavailable := status.Error(codes.Unavailable, errTransportClosing)
+		r := rcRead(t, context.Background(), fresh, 20, nil, cut(unavailable)...)
+		assert.Equal(t, unavailable, r.err, "the error as before")
+		assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}, clock.sleeps)
+		require.Len(t, r.requests, 4)
+		for _, req := range r.requests {
+			assert.Equal(t, rcRequest{gtid: "", lastPK: "", filter: req.filter}, req, "the copy starts again")
+		}
+		assert.Nil(t, r.cursor, "not the snapshot cursor")
+		logs := reconnectLogs(r.log)
+		assert.Contains(t, logs[len(logs)-1], "giving up reconnecting the VStream after 3 attempt(s)")
+	})
+	// vtgate ends every stream cleanly: Read stops early, and the handler
+	// keeps the cursor it returns. The snapshot cursor would make the next
+	// sync stream the binlog without copying the table.
+	t.Run("the stream ends cleanly", func(t *testing.T) {
+		clock := withStreamReconnect(t, 10*time.Second)
+		r := rcRead(t, context.Background(), fresh, 20, nil, cut(nil)...)
+		assert.ErrorIs(t, r.err, ErrReadStoppedEarly)
+		assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}, clock.sleeps)
+		require.Len(t, r.requests, 4)
+		assert.Nil(t, r.cursor, "not the snapshot cursor")
+		assert.Empty(t, r.checkpoints)
+	})
+}
+
+// A resumed copy whose streams only catch up with the binlog before they
+// fail: the position moves, the LastKnownPk does not. The reconnect keeps the
+// position, but no row was copied, so the budget is not reset.
+func TestRead_ReconnectBudgetIsNotResetByACopyThatOnlyCatchesUp(t *testing.T) {
+	clock := withStreamReconnect(t, 10*time.Second)
+	unavailable := status.Error(codes.Unavailable, errTransportClosing)
+	copyAt := &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test", Position: sp(15), LastKnownPk: testLastKnownPK("2")}
+	var streams []*vstreamClientMock
+	for i := 0; i < 40; i++ {
+		streams = append(streams, rcStream(unavailable, soEvents(rcCopyVGTID(16+i, "2"))))
+	}
+	r := rcRead(t, context.Background(), copyAt, 90, nil, streams...)
+	assert.Equal(t, unavailable, r.err)
+	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}, clock.sleeps)
+	require.Len(t, r.requests, 4)
+	assert.Equal(t, rcRequest{gtid: sp(18), lastPK: "2", filter: r.requests[0].filter}, r.requests[3], "the position the streams reached is kept")
+	require.NotNil(t, r.cursor)
+	assert.Equal(t, sp(19), r.cursor.Position)
+	assert.NotNil(t, r.cursor.LastKnownPk)
+}
+
+// A copy that reports a new LastKnownPk before each failure does make
+// progress: the budget starts again.
+func TestRead_ReconnectBudgetResetsWhenTheCopyMoves(t *testing.T) {
+	clock := withStreamReconnect(t, 4*time.Second)
+	unavailable := status.Error(codes.Unavailable, errTransportClosing)
+	fresh := &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test"}
+	r := rcRead(
+		t, context.Background(), fresh, 20, nil,
+		rcStream(unavailable, soEvents(rcCopyVGTID(15, ""), soFields(soOldFields), rcRow(1), rcCopyVGTID(15, "1"))),
+		rcStream(unavailable, soEvents(soFields(soOldFields), rcRow(2), rcCopyVGTID(15, "2"))),
+		rcStream(unavailable, soEvents(soFields(soOldFields), rcRow(3), rcCopyVGTID(15, "3"))),
+		rcStream(unavailable, soEvents(soFields(soOldFields), rcRow(4), rcCopyVGTID(15, "4"))),
+		rcStream(nil, soEvents(rcCopyVGTID(15, "")), soEvents(&binlogdatapb.VEvent{Type: binlogdatapb.VEventType_COPY_COMPLETED})),
+	)
+	require.NoError(t, r.err)
+	// Without the reset the 4s budget would be used up after 1+2s.
+	assert.Equal(t, []time.Duration{time.Second, time.Second, time.Second, time.Second}, clock.sleeps)
+	assert.Equal(t, "4", r.requests[4].lastPK)
+}
+
+func TestReconnectMadeProgress(t *testing.T) {
+	fresh := &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test"}
+	copyCursor := func(n int, pk string) *psdbconnect.TableCursor {
+		return &psdbconnect.TableCursor{Shard: "-", Keyspace: "connect-test", Position: sp(n), LastKnownPk: testLastKnownPK(pk)}
+	}
+	assert.True(t, reconnectMadeProgress(spCursor(10), spCursor(12)), "binlog: a new position")
+	assert.False(t, reconnectMadeProgress(spCursor(10), spCursor(10)))
+	assert.False(t, reconnectMadeProgress(fresh, fresh), "a fresh copy that starts again")
+	assert.True(t, reconnectMadeProgress(fresh, copyCursor(15, "1")), "a fresh copy with its first LastKnownPk")
+	assert.True(t, reconnectMadeProgress(copyCursor(15, "1"), copyCursor(15, "2")))
+	assert.False(t, reconnectMadeProgress(copyCursor(15, "1"), copyCursor(16, "1")), "copy: the position alone is the catch-up")
+	assert.False(t, reconnectMadeProgress(copyCursor(15, "1"), copyCursor(15, "1")))
+}
+
+// A shard that stays down: the first table of the sync uses up its reconnect
+// budget, the later ones on that shard do not wait out their own. A stream
+// that makes progress on the shard gives the tables after it a budget again.
+func TestRead_ReconnectGiveUpIsRememberedForTheShardInOneSync(t *testing.T) {
+	unavailable := status.Error(codes.Unavailable, errTabletGivingUp)
+	down := func() []*vstreamClientMock {
+		var streams []*vstreamClientMock
+		for i := 0; i < 10; i++ {
+			streams = append(streams, soErrStream(unavailable))
+		}
+		return streams
+	}
+	clock := withStreamReconnect(t, 10*time.Second)
+	ctx := WithReconnectGiveUps(context.Background())
+
+	first := rcRead(t, ctx, spCursor(10), 20, nil, down()...)
+	assert.Equal(t, unavailable, first.err)
+	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}, clock.sleeps)
+
+	clock.sleeps = nil
+	second := rcRead(t, ctx, spCursor(10), 20, nil, down()...)
+	assert.Equal(t, unavailable, second.err, "the error as before reconnects existed")
+	assert.Empty(t, clock.sleeps, "no reconnects for the next table on the shard")
+	assert.Len(t, second.requests, 1)
+	logs := reconnectLogs(second.log)
+	if assert.NotEmpty(t, logs) {
+		assert.Contains(t, logs[len(logs)-1], "not reconnecting the VStream (stream): an earlier table of this sync used up its reconnects on this shard")
+	}
+	require.NotNil(t, second.cursor)
+	assert.Equal(t, sp(10), second.cursor.Position)
+
+	// The position check fails the same way.
+	peeks := rcRead(t, ctx, spCursor(10), 20, func(int) error { return unavailable })
+	assert.Error(t, peeks.err)
+	assert.Empty(t, clock.sleeps)
+	assert.Equal(t, 1, peeks.peeks)
+
+	// The shard is back: a table is read to the end, and the one after it
+	// has a budget again.
+	read := rcRead(t, ctx, spCursor(10), 20, nil, rcStream(nil, soEvents(soVGTID(20)), soEvents(soVGTID(21))))
+	require.NoError(t, read.err)
+	after := rcRead(
+		t, ctx, spCursor(10), 20, nil,
+		soErrStream(unavailable),
+		rcStream(nil, soEvents(soVGTID(20)), soEvents(soVGTID(21))),
+	)
+	require.NoError(t, after.err)
+	assert.Equal(t, []time.Duration{time.Second}, clock.sleeps, "a budget again")
+
+	// Down again, and back with a stream that moves before it fails.
+	clock.sleeps = nil
+	again := rcRead(t, ctx, spCursor(10), 20, nil, down()...)
+	assert.Equal(t, unavailable, again.err)
+	assert.Len(t, clock.sleeps, 3)
+	clock.sleeps = nil
+	back := rcRead(
+		t, ctx, spCursor(10), 20, nil,
+		rcStream(unavailable, soEvents(soVGTID(12))),
+		rcStream(nil, soEvents(soVGTID(20)), soEvents(soVGTID(21))),
+	)
+	require.NoError(t, back.err)
+	assert.Equal(t, []time.Duration{time.Second}, clock.sleeps, "a budget again")
+
+	// Another sync (or a caller without the context) starts with a budget.
+	clock.sleeps = nil
+	other := rcRead(t, context.Background(), spCursor(10), 20, nil, down()...)
+	assert.Equal(t, unavailable, other.err)
+	assert.Len(t, clock.sleeps, 3)
+}
+
+func TestReconnectGiveUps(t *testing.T) {
+	var none *reconnectGiveUps
+	none.add("ks", "-80")
+	none.remove("ks", "-80")
+	assert.False(t, none.has("ks", "-80"), "no memory without WithReconnectGiveUps")
+	assert.Nil(t, reconnectGiveUpsFrom(context.Background()))
+
+	ctx := WithReconnectGiveUps(context.Background())
+	g := reconnectGiveUpsFrom(ctx)
+	g.add("ks", "-80")
+	assert.True(t, g.has("ks", "-80"))
+	assert.False(t, g.has("ks", "80-"), "another shard")
+	assert.False(t, g.has("other", "-80"), "another keyspace")
+	g.remove("ks", "-80")
+	assert.False(t, g.has("ks", "-80"))
+
+	derived, cancel := context.WithCancel(ctx)
+	defer cancel()
+	assert.True(t, SameReconnectGiveUps(ctx, derived))
+	assert.False(t, SameReconnectGiveUps(ctx, WithReconnectGiveUps(context.Background())))
+	assert.False(t, SameReconnectGiveUps(context.Background(), context.Background()))
 }
 
 func TestRead_TabletPickerTimeoutIsRetriedThenSuspected(t *testing.T) {

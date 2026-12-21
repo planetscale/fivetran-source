@@ -210,11 +210,21 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 	// budget is used up: Read then handles err as before. A done ctx is
 	// returned as the error.
 	retry := reconnectRetry{policy: defaultStreamReconnect}
+	// gaveUp: the shards an earlier Read of this sync gave up reconnecting
+	// to (see WithReconnectGiveUps). This Read then does not reconnect to
+	// the shard either, until one of its streams makes progress.
+	gaveUp := reconnectGiveUpsFrom(ctx)
 	reconnect := func(stage string, err error) (bool, error) {
+		if gaveUp.has(currentPosition.Keyspace, currentPosition.Shard) {
+			logger.Warning(fmt.Sprintf("%snot reconnecting the VStream (%s): an earlier table of this sync used up its reconnects on this shard: %s",
+				preamble, stage, streamErrorSummary(err)))
+			return false, nil
+		}
 		delay, ok := retry.next()
 		if !ok {
 			logger.Warning(fmt.Sprintf("%sgiving up reconnecting the VStream after %d attempt(s) within %v (%s): %s",
 				preamble, retry.attempt, retry.policy.budget, stage, streamErrorSummary(err)))
+			gaveUp.add(currentPosition.Keyspace, currentPosition.Shard)
 			return false, nil
 		}
 		logger.Info(fmt.Sprintf("%stransient VStream error (%s), reconnecting in %v (attempt %d): %s",
@@ -292,24 +302,34 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 				return currentSerializedCursor, errors.Wrap(sErr, "unable to serialize current position")
 			}
 		}
-		if madeProgress {
-			retry.progressed()
-		}
 		if ctx.Err() == nil && IsTransientStreamError(err) {
-			// Reconnect from the last position the stream received. A
-			// reduced stream (stopAtDDL) reconnects as one: same columns,
+			// Reconnect from the last position the stream received that a
+			// stream can resume from (see reconnectPosition). The rewind
+			// comes first: it is also the cursor Read returns when it gives
+			// up, and only what it keeps counts as progress for the budget.
+			// Otherwise a copy that is cut before its first LastKnownPk
+			// would start a new budget with every attempt.
+			//
+			// A reduced stream (stopAtDDL) reconnects as one: same columns,
 			// still no checkpoints, and resumeCursor still returns where it
 			// started; its rows are re-read if it does not get to the DDL.
+			if resume := reconnectPosition(previousPosition, currentPosition); resume != currentPosition {
+				currentPosition, currentSerializedCursor = resume, previousSerializedCursor
+			}
+			if reconnectMadeProgress(previousPosition, currentPosition) {
+				retry.progressed()
+				gaveUp.remove(currentPosition.Keyspace, currentPosition.Shard)
+			}
 			again, wErr := reconnect("stream", err)
 			if wErr != nil {
 				return resumeCursor(), wErr
 			}
 			if again {
-				if resume := reconnectPosition(previousPosition, currentPosition); resume != currentPosition {
-					currentPosition, currentSerializedCursor = resume, previousSerializedCursor
-				}
 				continue
 			}
+		} else if madeProgress {
+			retry.progressed()
+			gaveUp.remove(currentPosition.Keyspace, currentPosition.Shard)
 		}
 		if errors.Is(err, errSchemaChangeAhead) {
 			// currentPosition is the cursor in front of the schema change.

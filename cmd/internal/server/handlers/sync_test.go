@@ -1038,6 +1038,37 @@ func recordingReadFn(readTables *[]string) lib.ReadFunc {
 	}
 }
 
+// Every Read of one sync shares the reconnect give-ups (a shard that stays
+// down costs one reconnect budget, not one per table); another sync does not.
+func TestHandleSharesReconnectGiveUpsAcrossTheTablesOfOneSync(t *testing.T) {
+	psc := &lib.PlanetScaleSource{}
+	var ctxs []context.Context
+	db := lib.NewTestConnectClient(func(ctx context.Context, logger lib.DatabaseLogger, ps lib.PlanetScaleSource, tableName string, columns []string,
+		cur *psdbconnect.TableCursor, onResult lib.OnResult, onCursor lib.OnCursor, onUpdate lib.OnUpdate,
+	) (*lib.SerializedCursor, error) {
+		ctxs = append(ctxs, ctx)
+		return lib.TableCursorToSerializedCursor(&psdbconnect.TableCursor{Keyspace: cur.Keyspace, Shard: cur.Shard, Position: "MySQL56/" + tableName + ":1-20"})
+	})
+	for sync := 0; sync < 2; sync++ {
+		tl := &orderedTestLogger{testLogger: &testLogger{}, columns: map[string][]string{
+			"SalesDB:a_one": {"id", "a"},
+			"SalesDB:b_two": {"id", "b"},
+		}}
+		state := &lib.SyncState{Keyspaces: map[string]lib.KeyspaceState{
+			"SalesDB": {Streams: map[string]lib.ShardStates{
+				"SalesDB:a_one": streamWithProgress(t, []string{"id", "a"}, map[string]string{"-": "MySQL56/old:1-10"}),
+				"SalesDB:b_two": streamWithProgress(t, []string{"id", "b"}, map[string]string{"-": "MySQL56/old:1-10"}),
+			}},
+		}}
+		assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_one", "b_two")))
+	}
+	if assert.Len(t, ctxs, 4) {
+		assert.True(t, lib.SameReconnectGiveUps(ctxs[0], ctxs[1]), "the two tables of the first sync")
+		assert.True(t, lib.SameReconnectGiveUps(ctxs[2], ctxs[3]), "the two tables of the second sync")
+		assert.False(t, lib.SameReconnectGiveUps(ctxs[1], ctxs[2]), "not across syncs")
+	}
+}
+
 func lastPosition(t *testing.T, states []lib.SyncState, stream, shard string) string {
 	t.Helper()
 	if !assert.NotEmpty(t, states) {
