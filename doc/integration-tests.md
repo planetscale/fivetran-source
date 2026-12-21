@@ -63,9 +63,9 @@ simplest local setup is a development branch of your own, deleted when you are
 done (`keyspace show` should report two shards for `<database>_sharded`):
 
 ```sh
-pscale branch create <database> fs-it-<you> --from main --wait --org <org>
-pscale keyspace show <database> fs-it-<you> <database>_sharded --org <org>
-pscale password create <database> fs-it-<you> fs-it-<you> \
+pscale branch create <database> fs-local-<you> --from main --wait --org <org>
+pscale keyspace show <database> fs-local-<you> <database>_sharded --org <org>
+pscale password create <database> fs-local-<you> fs-local-<you> \
   --role admin --ttl 2h --format json --org <org>
 ```
 
@@ -74,8 +74,12 @@ Use `access_host_url`, `username` and `plain_text` from the password as
 name as `DATABASE_NAME`. When you are done:
 
 ```sh
-pscale branch delete <database> fs-it-<you> --force --org <org>
+pscale branch delete <database> fs-local-<you> --force --org <org>
 ```
+
+Don't name your own branch `fs-it-<number>-<number>`: that is the pattern of the
+CI job's branches, and the job deletes those when they are more than three
+hours old.
 
 ## Integration Tests in CI
 
@@ -91,7 +95,8 @@ on a development branch of its own. It uses no stored secrets:
    passes it to the tests as `DATABASE_*`.
 4. A final step deletes the branch, also when the tests fail or the run is
    cancelled. A run that could not clean up leaves a branch behind; the next
-   run deletes `fs-it-` branches that are more than three hours old.
+   run deletes `fs-it-<run id>-<run attempt>` branches that are more than
+   three hours old, and no other branch.
 
 Each run has its own branch, so runs do not share tables. Pull requests from
 forks skip the job, as they get no OIDC token for this repository.
@@ -112,7 +117,9 @@ development branches (`create_branch`, `delete_branch`), read branches and
 keyspaces (`read_branch`) and create passwords on development branches
 (`connect_branch`), and its lifetime has to cover one job (up to an hour).
 
-Without those variables set, the job is skipped with a notice.
+Without those variables set, the job fails in `planetscale/fivetran-source`,
+so that it can't pass without running a test. In a fork, which has no OIDC
+trust, it is skipped with a notice.
 
 ## Running
 

@@ -111,7 +111,15 @@ jobs:
             echo "Using a throwaway development branch $PS_BRANCH off $PS_DATABASE/$PS_PARENT_BRANCH"
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::Integration tests skipped: set the repository variables E2E_PS_ORG, E2E_PS_OIDC_TRUST and E2E_PS_DATABASE (or INTEGRATION_PS_DATABASE), see doc/integration-tests.md"
+            missing="set the repository variables E2E_PS_ORG, E2E_PS_OIDC_TRUST and E2E_PS_DATABASE (or INTEGRATION_PS_DATABASE), see doc/integration-tests.md"
+            # In this repository the variables are expected: without them the
+            # job would pass without running a test. A fork has no OIDC trust,
+            # so there it is skipped.
+            if [ "$GITHUB_REPOSITORY" = "planetscale/fivetran-source" ]; then
+              echo "::error::Integration tests cannot run: $missing"
+              exit 1
+            fi
+            echo "::notice::Integration tests skipped: $missing"
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -138,10 +146,12 @@ jobs:
           PLANETSCALE_SERVICE_TOKEN: ${{ steps.planetscale-auth.outputs.service-token }}
         run: |
           # Branches this job created more than three hours ago (longer than
-          # any run) were left behind by a run that could not clean up.
+          # any run) were left behind by a run that could not clean up. Only
+          # the names this job gives its branches (fs-it-<run id>-<attempt>):
+          # a branch someone made by hand is not this job's to delete.
           pscale branch list "$PS_DATABASE" --org "$PS_ORG" --format json |
             jq -r '.[]
-              | select(.name | startswith("fs-it-"))
+              | select(.name | test("^fs-it-[0-9]+-[0-9]+$"))
               | select((.created_at | sub("\\.[0-9]+"; "") | fromdateiso8601) < (now - 10800))
               | .name' |
             while read -r name; do
@@ -217,18 +227,23 @@ jobs:
           PLANETSCALE_SERVICE_TOKEN_ID: ${{ steps.planetscale-auth.outputs.service-token-id }}
           PLANETSCALE_SERVICE_TOKEN: ${{ steps.planetscale-auth.outputs.service-token }}
         run: |
-          if ! pscale branch show "$PS_DATABASE" "$PS_BRANCH" --org "$PS_ORG" >/dev/null 2>&1; then
-            echo "Branch $PS_BRANCH does not exist; nothing to delete"
-            exit 0
-          fi
+          # Only pscale's own "not found" means there is nothing to delete
+          # (the job failed before it created the branch). Any other failure,
+          # such as an API error or an expired service token, is retried and
+          # then fails the step: the branch may still be there.
           for attempt in 1 2 3 4 5 6; do
-            if pscale branch delete "$PS_DATABASE" "$PS_BRANCH" --org "$PS_ORG" --force; then
+            if out=$(pscale branch delete "$PS_DATABASE" "$PS_BRANCH" --org "$PS_ORG" --force --format json 2>&1); then
+              echo "Deleted branch $PS_BRANCH"
               exit 0
             fi
-            echo "Delete attempt $attempt failed, retrying in 10s"
+            if jq -e '.issues[]? | select(.code == "NOT_FOUND")' <<<"$out" >/dev/null 2>&1; then
+              echo "Branch $PS_BRANCH does not exist; nothing to delete"
+              exit 0
+            fi
+            echo "Delete attempt $attempt failed: $out"
             sleep 10
           done
-          echo "::warning::Could not delete branch $PS_BRANCH; the next run deletes fs-it- branches older than three hours, or delete it by hand"
+          echo "::warning::Could not delete branch $PS_BRANCH; a later run deletes this job's branches once they are older than three hours, or delete it by hand"
           exit 1
 
   # End-to-end schema change matrix (make test-e2e): every schema change is a
