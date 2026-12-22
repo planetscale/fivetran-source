@@ -86,7 +86,8 @@ const (
 )
 
 // The tables of a shard that are in the binlog phase are read in one shared
-// stream first; each table's own Read then starts from where that got to.
+// stream first. A table whose every shard was read that way gets no read
+// of its own in this sync.
 func TestSharedStreamReadsTheTablesOfAShardTogether(t *testing.T) {
 	order := []string{"id", "a", "b"}
 	state := &lib.SyncState{Keyspaces: map[string]lib.KeyspaceState{
@@ -112,17 +113,73 @@ func TestSharedStreamReadsTheTablesOfAShardTogether(t *testing.T) {
 		{keyspace: "SalesDB", shard: "-80", tables: []string{"customers@" + sharedOld + " [b,id]", "orders@" + sharedMid + " [b,id]"}},
 		{keyspace: "SalesDB", shard: "80-", tables: []string{"customers@" + sharedOld + " [b,id]", "orders@" + sharedOld + " [b,id]"}},
 	}, db.calls)
-	slices.Sort(reads)
-	assert.Equal(t, []string{
-		"customers/-80@" + sharedNew, "customers/80-@" + sharedNew,
-		"orders/-80@" + sharedNew, "orders/80-@" + sharedNew,
-	}, reads, "every table is still read on its own, from the shared stream's position")
+	assert.Empty(t, reads, "the shared streams read every shard of both tables: no read per table")
 	for _, stream := range []string{"SalesDB:customers", "SalesDB:orders"} {
 		for _, shard := range []string{"-80", "80-"} {
 			assert.Equal(t, sharedNew, lastPosition(t, tl.states, stream, shard))
 		}
 	}
 	assert.Empty(t, tl.tasks)
+}
+
+// A table is only left without a read of its own when the shared streams
+// read every one of its shards up to the shard's position.
+func TestSharedStreamThatStopsOnOneShardLeavesTheTablesToTheTableReads(t *testing.T) {
+	order := []string{"id", "a", "b"}
+	state := &lib.SyncState{Keyspaces: map[string]lib.KeyspaceState{
+		"SalesDB": {Streams: map[string]lib.ShardStates{
+			"SalesDB:customers": streamWithProgress(t, order, map[string]string{"-80": sharedOld, "80-": sharedOld}),
+			"SalesDB:orders":    streamWithProgress(t, order, map[string]string{"-80": sharedOld, "80-": sharedOld}),
+		}},
+	}}
+	var reads []string
+	db := newSharedReadClient(&reads)
+	db.fn = func(call sharedReadCall, tables []lib.ShardTable, onPositions lib.OnShardPositions) (map[string]string, error) {
+		if call.shard == "80-" {
+			return nil, lib.ErrShardTablesStopped
+		}
+		out := map[string]string{}
+		for _, table := range tables {
+			out[table.Name] = sharedNew
+		}
+		return out, onPositions(out)
+	}
+	tl := sharedReadLogger("customers", "orders")
+	var client lib.ConnectClient = db
+	require.NoError(t, (&Sync{}).Handle(context.Background(), &lib.PlanetScaleSource{}, &client, tl, state, columnOrderSelection("customers", "orders")))
+
+	slices.Sort(reads)
+	assert.Equal(t, []string{
+		"customers/-80@" + sharedNew, "customers/80-@" + sharedOld,
+		"orders/-80@" + sharedNew, "orders/80-@" + sharedOld,
+	}, reads)
+}
+
+// A shard's column order is saved by the table's own read, so a table that
+// has none saved yet is still read on its own after the shared stream.
+func TestSharedStreamLeavesATableWithoutASavedColumnOrderToItsOwnRead(t *testing.T) {
+	order := []string{"id", "a", "b"}
+	state := &lib.SyncState{Keyspaces: map[string]lib.KeyspaceState{
+		"SalesDB": {Streams: map[string]lib.ShardStates{
+			"SalesDB:customers": streamWithProgress(t, order, map[string]string{"-": sharedOld}),
+			"SalesDB:orders":    streamWithProgress(t, nil, map[string]string{"-": sharedOld}),
+		}},
+	}}
+	var reads []string
+	db := newSharedReadClient(&reads)
+	db.fn = func(call sharedReadCall, tables []lib.ShardTable, onPositions lib.OnShardPositions) (map[string]string, error) {
+		out := map[string]string{}
+		for _, table := range tables {
+			out[table.Name] = sharedNew
+		}
+		return out, onPositions(out)
+	}
+	tl := sharedReadLogger("customers", "orders")
+	var client lib.ConnectClient = db
+	require.NoError(t, (&Sync{}).Handle(context.Background(), &lib.PlanetScaleSource{}, &client, tl, state, columnOrderSelection("customers", "orders")))
+
+	require.Len(t, db.calls, 1)
+	assert.Equal(t, []string{"orders/-@" + sharedNew}, reads)
 }
 
 // A shared stream that stops is not an error of the sync: the positions it

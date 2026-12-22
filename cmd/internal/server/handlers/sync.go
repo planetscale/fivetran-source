@@ -101,7 +101,7 @@ func (s *Sync) handle(ctx context.Context, psc *lib.PlanetScaleSource, db *lib.C
 	// shard's binlog is read once for all of them. Whatever that leaves (the
 	// other tables, and anything a shared stream did not get to) is read
 	// table by table below, from the cursors in state.
-	readSharedStreams(ctx, psc, db, logger, state, schema, noteOutput, func() bool { return ctx.Err() != nil || outputErr != nil })
+	shared := readSharedStreams(ctx, psc, db, logger, state, schema, noteOutput, func() bool { return ctx.Err() != nil || outputErr != nil })
 keyspaces:
 	for _, ks := range includedKeyspaces(schema) {
 		for _, table := range includedTables(ks) {
@@ -112,6 +112,10 @@ keyspaces:
 			streamState, ok := state.Keyspaces[ks.SchemaName].Streams[stateKey]
 			if !ok {
 				return status.Error(codes.Internal, fmt.Sprintf("Unable to read state for stream %v", stateKey))
+			}
+			if shared.covers(stateKey, streamState) {
+				logger.Info(fmt.Sprintf("table %s: read up to the position of every shard by the shared VStream, nothing left to read in this sync", stateKey))
+				continue
 			}
 			onRow := func(res *sqltypes.Result, op lib.Operation) error {
 				return noteOutput(logger.Record(res, ks, table, op))
