@@ -109,7 +109,8 @@ func stOldTxn(n int, rows ...*binlogdatapb.VEvent) *vtgatepb.VStreamResponse {
 }
 
 func TestReadShardTables_OneStreamForTablesAtTheSamePosition(t *testing.T) {
-	r := stRead(t, []ShardTable{stTable("customers", 10), stTable("orders", 10)}, sp(12), rcStream(nil,
+	r := stRead(t, []ShardTable{stTable("customers", 10), stTable("orders", 10)}, sp(12), rcStream(
+		nil,
 		soEvents(stFields("customers"), stFields("orders")),
 		stTxn(11, stRow("customers", 1), stRow("orders", 2)),
 		stTxn(12, stRow("orders", 3)),
@@ -136,7 +137,8 @@ func TestReadShardTables_OneStreamForTablesAtTheSamePosition(t *testing.T) {
 // The stream starts at the oldest position. A table that is ahead of it is
 // only sent the transactions its own position does not contain.
 func TestReadShardTables_ATableAheadIsNotSentWhatItHas(t *testing.T) {
-	r := stRead(t, []ShardTable{stTable("customers", 12), stTable("orders", 10)}, sp(13), rcStream(nil,
+	r := stRead(t, []ShardTable{stTable("customers", 12), stTable("orders", 10)}, sp(13), rcStream(
+		nil,
 		soEvents(stFields("customers"), stFields("orders")),
 		stTxn(11, stRow("customers", 1), stRow("orders", 1)),
 		stTxn(12, stRow("customers", 2), stRow("orders", 2)),
@@ -153,7 +155,8 @@ func TestReadShardTables_ATableAheadIsNotSentWhatItHas(t *testing.T) {
 func TestReadShardTables_ATableIsSentATransactionItsPositionDoesNotContain(t *testing.T) {
 	// customers has transaction 12 but not 11.
 	customers := ShardTable{Name: "customers", Columns: []string{"id", "name"}, Position: fmt.Sprintf("MySQL56/%s:1-10:12", stepOverUUID)}
-	r := stRead(t, []ShardTable{customers, stTable("orders", 10)}, sp(13), rcStream(nil,
+	r := stRead(t, []ShardTable{customers, stTable("orders", 10)}, sp(13), rcStream(
+		nil,
 		soEvents(stFields("customers"), stFields("orders")),
 		stTxn(11, stRow("customers", 1)),
 		stTxn(12, stRow("customers", 2)),
@@ -167,7 +170,8 @@ func TestReadShardTables_ATableIsSentATransactionItsPositionDoesNotContain(t *te
 // The position of a transaction may also come in front of its rows: what a
 // table is sent, and its position, are decided when the transaction ends.
 func TestReadShardTables_APositionInFrontOfItsRowsIsTheSameTransaction(t *testing.T) {
-	r := stRead(t, []ShardTable{stTable("customers", 12), stTable("orders", 10)}, sp(13), rcStream(nil,
+	r := stRead(t, []ShardTable{stTable("customers", 12), stTable("orders", 10)}, sp(13), rcStream(
+		nil,
 		soEvents(stFields("customers"), stFields("orders")),
 		stOldTxn(11, stRow("customers", 1), stRow("orders", 1)),
 		stOldTxn(12, stRow("customers", 2), stRow("orders", 2)),
@@ -188,7 +192,8 @@ func TestReadShardTables_ACutTransactionMovesNoTable(t *testing.T) {
 		"a COMMIT without a position": soEvents(stEvent(binlogdatapb.VEventType_BEGIN), stEvent(binlogdatapb.VEventType_COMMIT)),
 	} {
 		t.Run(name, func(t *testing.T) {
-			r := stRead(t, []ShardTable{stTable("customers", 10), stTable("orders", 10)}, sp(20), rcStream(nil,
+			r := stRead(t, []ShardTable{stTable("customers", 10), stTable("orders", 10)}, sp(20), rcStream(
+				nil,
 				soEvents(stFields("customers"), stFields("orders")),
 				stTxn(11, stRow("orders", 1)),
 				cut,
@@ -202,7 +207,8 @@ func TestReadShardTables_ACutTransactionMovesNoTable(t *testing.T) {
 // A table keeps its own position until the stream has passed it.
 func TestReadShardTables_ATableAheadKeepsItsPositionWhenTheStreamStopsBehindIt(t *testing.T) {
 	unavailable := status.Error(codes.Unavailable, errTransportClosing)
-	r := stRead(t, []ShardTable{stTable("customers", 12), stTable("orders", 10)}, sp(20), rcStream(unavailable,
+	r := stRead(t, []ShardTable{stTable("customers", 12), stTable("orders", 10)}, sp(20), rcStream(
+		unavailable,
 		soEvents(stFields("customers"), stFields("orders")),
 		stTxn(11, stRow("customers", 1), stRow("orders", 1)),
 	))
@@ -216,7 +222,8 @@ func TestReadShardTables_ATableAheadKeepsItsPositionWhenTheStreamStopsBehindIt(t
 // The rows of a transaction whose position never arrived are not sent to a
 // table that could have had it already.
 func TestReadShardTables_ACutTransactionIsNotSentToATableThatIsAhead(t *testing.T) {
-	r := stRead(t, []ShardTable{stTable("customers", 12), stTable("orders", 10)}, sp(20), rcStream(nil,
+	r := stRead(t, []ShardTable{stTable("customers", 12), stTable("orders", 10)}, sp(20), rcStream(
+		nil,
 		soEvents(stFields("customers"), stFields("orders")),
 		soEvents(stEvent(binlogdatapb.VEventType_BEGIN), stRow("customers", 1), soVGTID(11)),
 	))
@@ -230,7 +237,8 @@ func TestReadShardTables_ACutTransactionIsNotSentToATableThatIsAhead(t *testing.
 // A DDL's position arrives just before it: the shared stream stops in front
 // of that position, for every table.
 func TestReadShardTables_StopsInFrontOfADDL(t *testing.T) {
-	r := stRead(t, []ShardTable{stTable("customers", 10), stTable("orders", 10)}, sp(20), rcStream(nil,
+	r := stRead(t, []ShardTable{stTable("customers", 10), stTable("orders", 10)}, sp(20), rcStream(
+		nil,
 		soEvents(stFields("customers"), stFields("orders")),
 		stTxn(11, stRow("customers", 1)),
 		soEvents(soVGTID(12), soDDL()),
@@ -246,7 +254,8 @@ func TestReadShardTables_StopsInFrontOfADDL(t *testing.T) {
 // The DDL's position can also be the shard's current position: the stream
 // must not end as complete before it saw the DDL.
 func TestReadShardTables_ADDLAtTheStopPositionIsNotPassed(t *testing.T) {
-	r := stRead(t, []ShardTable{stTable("customers", 10), stTable("orders", 10)}, sp(12), rcStream(nil,
+	r := stRead(t, []ShardTable{stTable("customers", 10), stTable("orders", 10)}, sp(12), rcStream(
+		nil,
 		stTxn(11),
 		soEvents(soVGTID(12), soDDL()),
 	))
@@ -289,7 +298,8 @@ func TestReadShardTables_ARowCallbackErrorIsNotAStreamError(t *testing.T) {
 	sendFailed := status.Error(codes.Unavailable, errTransportClosing)
 	customers := stTable("customers", 10)
 	customers.OnResult = func(*sqltypes.Result, Operation) error { return sendFailed }
-	r := stRead(t, []ShardTable{customers, stTable("orders", 10)}, sp(12), rcStream(nil,
+	r := stRead(t, []ShardTable{customers, stTable("orders", 10)}, sp(12), rcStream(
+		nil,
 		soEvents(stFields("customers"), stFields("orders")),
 		stTxn(11, stRow("customers", 1)),
 	))
