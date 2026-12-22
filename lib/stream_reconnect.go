@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -57,15 +58,17 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 // reconnectRetry tracks the reconnects of one Read.
 type reconnectRetry struct {
 	policy streamReconnect
-	// started is the time of the first transient error since the stream
-	// last made progress; zero if there was none.
+	// started is the time of the first transient error since the last
+	// restart (see restart); zero if there was none.
 	started time.Time
 	// attempt counts the reconnects since then.
 	attempt int
 }
 
-// progressed starts a new budget: the stream moved since the last error.
-func (r *reconnectRetry) progressed() {
+// restart starts a new budget. Read does so when a reconnect kept progress,
+// and when a stream ended without a transient error: the reconnects before
+// it worked, so a later error is a new outage, with its own budget.
+func (r *reconnectRetry) restart() {
 	r.started, r.attempt = time.Time{}, 0
 }
 
@@ -132,13 +135,18 @@ var permanentStreamErrorText = []string{
 //     and then handles it as before.
 //   - errStreamEnded: vtgate ended the stream cleanly before the stop
 //     position (a vtgate draining for a rollout).
+//   - codes.Internal "unexpected EOF": the stream ended in the middle of a
+//     message, as when a proxy or load balancer on the way closes the HTTP/2
+//     stream of a long VStream. grpc-go reports io.ErrUnexpectedEOF from
+//     reading a message as Internal, not Unavailable. The cut message is
+//     dropped; the reconnect resumes from the last position received.
 //
 // Anything else is not: the read window's own DeadlineExceeded (Read has its
 // timeout handling), Canceled and DeadlineExceeded of the sync, Unknown (for
 // example "vstream ended unexpectedly", which can hide anything),
 // FailedPrecondition (purged binary logs, schema incompatibility), shard not
-// found, InvalidArgument, Internal, authentication errors, and errors from
-// handling events (eventHandlingError).
+// found, InvalidArgument, any other Internal, authentication errors, and
+// errors from handling events (eventHandlingError).
 func IsTransientStreamError(err error) bool {
 	if err == nil {
 		return false
@@ -171,6 +179,8 @@ func IsTransientStreamError(err error) bool {
 			}
 		}
 		return true
+	case codes.Internal:
+		return strings.Contains(s.Message(), io.ErrUnexpectedEOF.Error())
 	case codes.Canceled, codes.Unknown:
 		return tabletNotFoundForVStream.MatchString(err.Error())
 	default:

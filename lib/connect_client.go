@@ -64,6 +64,11 @@ const defaultCursorCheckpointInterval = 10 * time.Minute
 // current position again.
 const maxReadWindow = time.Hour
 
+// noProgressTimeoutBackoff is the first wait after a read window that timed
+// out without progress; it doubles with every such window in a row. A
+// variable so that tests don't wait for it.
+var noProgressTimeoutBackoff = 10 * time.Second
+
 var (
 	cursorCheckpointRows       = 1000
 	cursorCheckpointInterval   = defaultCursorCheckpointInterval
@@ -154,7 +159,7 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 	// Timeout tracking variables
 	consecutiveTimeouts := 0
 	const timeoutMultiplier = 2.8
-	backoffDuration := 10 * time.Second
+	backoffDuration := noProgressTimeoutBackoff
 
 	// The shard's own column order, when the sync handler checked it (see
 	// ShardColumnOrder); otherwise vtgate's information_schema, as before.
@@ -335,7 +340,7 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 				currentPosition, currentSerializedCursor, rewound = resume, previousSerializedCursor, true
 			}
 			if reconnectMadeProgress(previousPosition, currentPosition) {
-				retry.progressed()
+				retry.restart()
 				gaveUp.remove(currentPosition.Keyspace, currentPosition.Shard)
 			}
 			again, wErr := reconnect("stream", err, func() error {
@@ -358,9 +363,17 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 			if again {
 				continue
 			}
-		} else if madeProgress {
-			retry.progressed()
-			gaveUp.remove(currentPosition.Keyspace, currentPosition.Shard)
+		} else {
+			// The stream ended without a transient error, such as a read
+			// window that timed out: the outage that started the budget is
+			// over, with or without progress. Otherwise the time a quiet
+			// table spends in later read windows would count against the
+			// budget, and an unrelated outage minutes later would find it
+			// used up. The shard's give-up is only cleared by progress.
+			retry.restart()
+			if madeProgress {
+				gaveUp.remove(currentPosition.Keyspace, currentPosition.Shard)
+			}
 		}
 		if errors.Is(err, errSchemaChangeAhead) {
 			// currentPosition is the cursor in front of the schema change.
@@ -506,7 +519,7 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 						logger.Info(fmt.Sprintf("%sTimeout occurred after cursor progress; continuing without incrementing no-progress timeout counter", preamble))
 					}
 					consecutiveTimeouts = 0
-					backoffDuration = 10 * time.Second
+					backoffDuration = noProgressTimeoutBackoff
 					logger.Info(fmt.Sprintf("%sIncreased read timeout to: %v", preamble, readDuration))
 					continue
 				}

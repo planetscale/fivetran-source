@@ -85,6 +85,9 @@ func TestIsTransientStreamError(t *testing.T) {
 		status.Error(codes.Unknown, vstreamReplicaNotFoundErrorMessage),
 		errStreamEnded,
 		fmt.Errorf("wrapped: %w", status.Error(codes.Unavailable, errTransportClosing)),
+		// grpc-go when a stream ends in the middle of a message.
+		status.Error(codes.Internal, io.ErrUnexpectedEOF.Error()),
+		fmt.Errorf("wrapped: %w", status.Error(codes.Internal, "unexpected EOF")),
 	}
 	for _, err := range transient {
 		assert.True(t, IsTransientStreamError(err), "%v", err)
@@ -111,11 +114,67 @@ func TestIsTransientStreamError(t *testing.T) {
 		status.Error(codes.Unknown, "shard -80 not found in vgtid"),
 		status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: dial tcp: lookup db.example.com: no such host"`),
 		status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate signed by unknown authority"`),
+		// One case per text in permanentStreamErrorText, each without the
+		// other texts, and one that only matches when case is ignored.
+		status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: x509: failed to load system roots and no roots provided"`),
+		status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: remote error: tls: handshake failure"`),
+		status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: the server's certificate is not trusted"`),
+		status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`),
+		status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: dial tcp: lookup db.example.com: No Such Host"`),
+		io.ErrUnexpectedEOF, // not a gRPC status
+		status.Error(codes.Internal, "stream terminated by RST_STREAM with error code: INTERNAL_ERROR"),
+		status.Error(codes.Unknown, "unexpected EOF"),
+		&eventHandlingError{err: status.Error(codes.Internal, "unexpected EOF")},
 		// A failed Send to Fivetran from a row callback.
 		&eventHandlingError{err: rowCallbackError("unable to serialize row", status.Error(codes.Unavailable, errTransportClosing))},
 	}
 	for _, err := range permanent {
 		assert.False(t, IsTransientStreamError(err), "%v", err)
+	}
+}
+
+func TestStreamErrorSummary(t *testing.T) {
+	gtids := "MySQL56/e1a2b3c4-0000-1111-2222-333344445555:1-123456,f6a7b8c9-0000-1111-2222-333344445555:1-99"
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "a stream vtgate ended early",
+			err:  fmt.Errorf("read: %w", errStreamEnded),
+			want: "vtgate ended the stream before the current position",
+		},
+		{
+			name: "the vttablet part of the error, when it has one",
+			err:  status.Error(codeClusterEvent, errTabletShuttingDown),
+			want: "rpc error: code = Code(17) desc = operation not allowed in state SHUTTING_DOWN",
+		},
+		{
+			name: "the gRPC code and message otherwise",
+			err:  status.Error(codes.Unavailable, errTransportClosing),
+			want: "Unavailable: " + errTransportClosing,
+		},
+		{
+			name: "no GTID set",
+			err:  status.Error(codes.Unavailable, "error starting stream from shard GTID "+gtids+": transport is closing"),
+			want: "Unavailable: error starting stream from shard GTID MySQL56/…: transport is closing",
+		},
+		{
+			name: "one line",
+			err:  status.Error(codes.Unavailable, "error reading from server:\n\t transport   is closing"),
+			want: "Unavailable: error reading from server: transport is closing",
+		},
+		{
+			name: "cut to the maximum length",
+			err:  status.Error(codes.Unavailable, strings.Repeat("é", maxVStreamErrorReasonLength+100)),
+			want: "Unavailable: " + strings.Repeat("é", maxVStreamErrorReasonLength) + "…",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, streamErrorSummary(tt.err))
+		})
 	}
 }
 
@@ -148,7 +207,7 @@ func TestReconnectRetryBackoffAndBudget(t *testing.T) {
 	assert.LessOrEqual(t, total, time.Minute)
 	assert.Greater(t, total+4*time.Second, time.Minute, "uses the budget")
 
-	r.progressed()
+	r.restart()
 	d, ok := r.next()
 	assert.True(t, ok)
 	assert.Equal(t, time.Second, d, "a new budget after progress")
@@ -312,6 +371,27 @@ func TestRead_ReconnectsAfterATransientErrorFromTheLastPosition(t *testing.T) {
 	assert.NotContains(t, logs[0], "MySQL56/", "no GTID sets in the short line")
 }
 
+// A long VStream whose HTTP/2 stream is closed in the middle of a message:
+// grpc-go returns Internal "unexpected EOF", not Unavailable.
+func TestRead_ReconnectsAfterTheStreamIsCutInTheMiddleOfAMessage(t *testing.T) {
+	clock := withStreamReconnect(t, time.Minute)
+	cut := status.Error(codes.Internal, io.ErrUnexpectedEOF.Error())
+	r := rcRead(
+		t, context.Background(), spCursor(10), 20, nil,
+		rcStream(cut, soEvents(soFields(soOldFields), rcRow(1), soVGTID(12))),
+		rcStream(nil, soEvents(soFields(soOldFields), rcRow(2), soVGTID(20)), soEvents(soVGTID(21))),
+	)
+	require.NoError(t, r.err)
+	assert.Equal(t, []string{sp(10), sp(12)}, []string{r.requests[0].gtid, r.requests[1].gtid})
+	assert.Equal(t, sp(21), r.cursor.Position)
+	assert.Equal(t, 2, r.rows)
+	assert.Equal(t, []time.Duration{time.Second}, clock.sleeps)
+
+	logs := reconnectLogs(r.log)
+	require.Len(t, logs, 1)
+	assert.Contains(t, logs[0], "Internal: unexpected EOF")
+}
+
 func TestRead_ReconnectsWhileTheTabletRestarts(t *testing.T) {
 	clock := withStreamReconnect(t, time.Minute)
 	shuttingDown := status.Error(codeClusterEvent, errTabletShuttingDown)
@@ -427,6 +507,29 @@ func TestRead_ReconnectBudgetResetsAfterAProgressingReadWindow(t *testing.T) {
 	)
 	require.NoError(t, r.err)
 	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, time.Second}, clock.sleeps)
+}
+
+// A read window that times out without progress starts a new budget too:
+// the reconnects before it worked, and the time a quiet table then spends
+// in its read windows is not part of that outage.
+func TestRead_ReconnectBudgetResetsAfterAReadWindowWithoutProgress(t *testing.T) {
+	clock := withStreamReconnect(t, 4*time.Second)
+	savedBackoff := noProgressTimeoutBackoff
+	noProgressTimeoutBackoff = time.Millisecond
+	t.Cleanup(func() { noProgressTimeoutBackoff = savedBackoff })
+	unavailable := status.Error(codes.Unavailable, errTransportClosing)
+	timedOut := status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+	r := rcRead(
+		t, context.Background(), spCursor(10), 20, nil,
+		soErrStream(unavailable), // 1s
+		soErrStream(unavailable), // 2s
+		soErrStream(timedOut),    // a quiet read window, nothing received
+		soErrStream(unavailable), // 1s again; 4s would be past the budget
+		rcStream(nil, soEvents(soVGTID(20)), soEvents(soVGTID(21))),
+	)
+	require.NoError(t, r.err)
+	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, time.Second}, clock.sleeps)
+	assert.Len(t, r.requests, 5)
 }
 
 func TestRead_NonTransientErrorsAreNotRetried(t *testing.T) {
