@@ -315,6 +315,7 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 			syncOnCursor = nil
 		}
 		var copied bool
+		streamStarted := retry.policy.now()
 		currentPosition, copied, err = p.syncStream(ctx, logger, tableName, streamColumns, stopAtDDL, stopBeforeDDL, currentPosition, latestCursorPosition, ps, tabletType, readDuration, onResult, syncOnCursor, onUpdate)
 		madeProgress := tableCursorMadeProgress(previousPosition, currentPosition)
 		if tableCursorHasProgress(currentPosition) {
@@ -342,6 +343,8 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 			if reconnectMadeProgress(previousPosition, currentPosition) {
 				retry.restart()
 				gaveUp.remove(currentPosition.Keyspace, currentPosition.Shard)
+			} else {
+				retry.outlivedBudget(retry.policy.now().Sub(streamStarted))
 			}
 			again, wErr := reconnect("stream", err, func() error {
 				// Checkpoint the progress first, as at the end of a read

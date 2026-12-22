@@ -85,9 +85,12 @@ func TestIsTransientStreamError(t *testing.T) {
 		status.Error(codes.Unknown, vstreamReplicaNotFoundErrorMessage),
 		errStreamEnded,
 		fmt.Errorf("wrapped: %w", status.Error(codes.Unavailable, errTransportClosing)),
-		// grpc-go when a stream ends in the middle of a message.
+		// grpc-go when the HTTP/2 stream is closed or reset without gRPC's
+		// trailers (see TestGRPCErrorsForACutStreamAreTransient).
 		status.Error(codes.Internal, io.ErrUnexpectedEOF.Error()),
 		fmt.Errorf("wrapped: %w", status.Error(codes.Internal, "unexpected EOF")),
+		status.Error(codes.Internal, "server closed the stream without sending trailers"),
+		status.Error(codes.Internal, "stream terminated by RST_STREAM with error code: INTERNAL_ERROR"),
 	}
 	for _, err := range transient {
 		assert.True(t, IsTransientStreamError(err), "%v", err)
@@ -122,8 +125,9 @@ func TestIsTransientStreamError(t *testing.T) {
 		status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`),
 		status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: dial tcp: lookup db.example.com: No Such Host"`),
 		io.ErrUnexpectedEOF, // not a gRPC status
-		status.Error(codes.Internal, "stream terminated by RST_STREAM with error code: INTERNAL_ERROR"),
+		status.Error(codes.Internal, "stream terminated by RST_STREAM with error code: PROTOCOL_ERROR"),
 		status.Error(codes.Unknown, "unexpected EOF"),
+		status.Error(codes.Unknown, "server closed the stream without sending trailers"),
 		&eventHandlingError{err: status.Error(codes.Internal, "unexpected EOF")},
 		// A failed Send to Fivetran from a row callback.
 		&eventHandlingError{err: rowCallbackError("unable to serialize row", status.Error(codes.Unavailable, errTransportClosing))},
@@ -530,6 +534,79 @@ func TestRead_ReconnectBudgetResetsAfterAReadWindowWithoutProgress(t *testing.T)
 	require.NoError(t, r.err)
 	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, time.Second}, clock.sleeps)
 	assert.Len(t, r.requests, 5)
+}
+
+// A stream that ran for longer than the budget before it failed starts a new
+// budget: the reconnect that opened it worked. Read windows grow to an hour,
+// so that can happen inside one window, without progress.
+func TestRead_ReconnectBudgetRestartsAfterAStreamThatOutlivedIt(t *testing.T) {
+	clock := withStreamReconnect(t, time.Minute)
+	unavailable := status.Error(codes.Unavailable, errTransportClosing)
+	// quiet is a stream that receives nothing for five minutes, then fails.
+	quiet := func() *vstreamClientMock {
+		return &vstreamClientMock{recvFn: func() (*vtgatepb.VStreamResponse, error) {
+			clock.now = clock.now.Add(5 * time.Minute)
+			return nil, unavailable
+		}}
+	}
+	r := rcRead(
+		t, context.Background(), spCursor(10), 20, nil,
+		soErrStream(unavailable), // 1s
+		quiet(),                  // 1s again: a new outage
+		rcStream(nil, soEvents(soVGTID(20)), soEvents(soVGTID(21))),
+	)
+	require.NoError(t, r.err)
+	assert.Equal(t, []time.Duration{time.Second, time.Second}, clock.sleeps)
+
+	// Attempts that hang for longer than the budget before they fail look
+	// the same, so only maxOutlivedBudgets of them in a row count.
+	clock.sleeps = nil
+	var hanging []*vstreamClientMock
+	for i := 0; i < 10; i++ {
+		hanging = append(hanging, quiet())
+	}
+	r = rcRead(t, context.Background(), spCursor(10), 20, nil, hanging...)
+	assert.Equal(t, unavailable, r.err)
+	assert.Len(t, clock.sleeps, 1+maxOutlivedBudgets)
+	assert.Len(t, r.requests, 2+maxOutlivedBudgets)
+
+	// Progress shows that the streams do work, so the count starts over.
+	clock.sleeps = nil
+	streams := []*vstreamClientMock{soErrStream(unavailable)}
+	for i := 0; i < maxOutlivedBudgets; i++ {
+		streams = append(streams, quiet())
+	}
+	streams = append(
+		streams,
+		rcStream(unavailable, soEvents(soVGTID(12))), // progress
+		quiet(), // counts as a new outage again
+		rcStream(nil, soEvents(soVGTID(20)), soEvents(soVGTID(21))),
+	)
+	r = rcRead(t, context.Background(), spCursor(10), 20, nil, streams...)
+	require.NoError(t, r.err)
+	assert.Len(t, clock.sleeps, 3+maxOutlivedBudgets)
+}
+
+// A read window without progress starts a new budget, but it does not clear
+// the shard's give-up: only progress shows that the shard is back.
+func TestRead_ReconnectGiveUpSurvivesAReadWindowWithoutProgress(t *testing.T) {
+	clock := withStreamReconnect(t, time.Minute)
+	savedBackoff := noProgressTimeoutBackoff
+	noProgressTimeoutBackoff = time.Millisecond
+	t.Cleanup(func() { noProgressTimeoutBackoff = savedBackoff })
+	unavailable := status.Error(codes.Unavailable, errTransportClosing)
+	ctx := WithReconnectGiveUps(context.Background())
+	reconnectGiveUpsFrom(ctx).add("connect-test", "-")
+
+	r := rcRead(
+		t, ctx, spCursor(10), 20, nil,
+		soErrStream(status.Error(codes.DeadlineExceeded, "context deadline exceeded")),
+		soErrStream(unavailable),
+		rcStream(nil, soEvents(soVGTID(20)), soEvents(soVGTID(21))),
+	)
+	assert.Equal(t, unavailable, r.err)
+	assert.Empty(t, clock.sleeps, "no reconnect on a shard that was given up")
+	assert.Len(t, r.requests, 2)
 }
 
 func TestRead_NonTransientErrorsAreNotRetried(t *testing.T) {
