@@ -343,7 +343,9 @@ func (p connectClient) Read(ctx context.Context, logger DatabaseLogger, ps Plane
 			if reconnectMadeProgress(previousPosition, currentPosition) {
 				retry.restart()
 				gaveUp.remove(currentPosition.Keyspace, currentPosition.Shard)
-			} else {
+			} else if !IsVStreamTabletNotFoundError(err, tabletType) {
+				// Not vtgate's tablet picker timeout: it takes longer than
+				// the budget to fail, without ever having had a stream.
 				retry.outlivedBudget(retry.policy.now().Sub(streamStarted))
 			}
 			again, wErr := reconnect("stream", err, func() error {

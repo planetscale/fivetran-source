@@ -978,6 +978,24 @@ func TestRead_TabletPickerTimeoutIsRetriedThenSuspected(t *testing.T) {
 		assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}, clock.sleeps)
 		assert.Len(t, r.requests, 4)
 	})
+	// vtgate waits for a tablet for longer than the budget before it
+	// returns the error. Such an attempt never had a stream, so it does not
+	// count as one that outlived the budget.
+	t.Run("the picker takes longer than the budget", func(t *testing.T) {
+		clock := withStreamReconnect(t, time.Minute)
+		var streams []*vstreamClientMock
+		for i := 0; i < 10; i++ {
+			streams = append(streams, &vstreamClientMock{recvFn: func() (*vtgatepb.VStreamResponse, error) {
+				clock.now = clock.now.Add(90 * time.Second)
+				return nil, picker
+			}})
+		}
+		r := rcRead(t, context.Background(), spCursor(10), 20, nil, streams...)
+		var suspected *SuspectedBinlogExpirationError
+		assert.True(t, errors.As(r.err, &suspected), "got %v", r.err)
+		assert.Equal(t, []time.Duration{time.Second}, clock.sleeps)
+		assert.Len(t, r.requests, 2)
+	})
 }
 
 func TestRead_TrackedStepOverReducedStreamReconnectsWithoutCheckpoints(t *testing.T) {
