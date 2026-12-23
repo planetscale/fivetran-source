@@ -167,6 +167,47 @@ func TestReadShardTables_ATableIsSentATransactionItsPositionDoesNotContain(t *te
 	assert.Equal(t, map[string]string{"customers": sp(13), "orders": sp(13)}, r.positions)
 }
 
+// Each transaction is decided on its own: the rows held for one are not
+// sent again with the next.
+func TestReadShardTables_EachTransactionATableLacksIsSentOnce(t *testing.T) {
+	// customers has transaction 13 but neither 11 nor 12.
+	customers := ShardTable{Name: "customers", Columns: []string{"id", "name"}, Position: fmt.Sprintf("MySQL56/%s:1-10:13", stepOverUUID)}
+	r := stRead(t, []ShardTable{customers, stTable("orders", 10)}, sp(14), rcStream(
+		nil,
+		soEvents(stFields("customers"), stFields("orders")),
+		stTxn(11, stRow("customers", 1)),
+		stTxn(12, stRow("customers", 2)),
+		stTxn(13, stRow("customers", 3)),
+		stTxn(14, stRow("customers", 4)),
+	))
+	require.NoError(t, r.err)
+	assert.Equal(t, []string{"1", "2", "4"}, r.rows["customers"])
+	assert.Equal(t, map[string]string{"customers": sp(14), "orders": sp(14)}, r.positions)
+}
+
+// The rows of a transaction that was rolled back, or that never got its
+// COMMIT, are not sent with the transaction after it.
+func TestReadShardTables_RowsOfATransactionWithoutACommitAreDropped(t *testing.T) {
+	for name, end := range map[string][]*binlogdatapb.VEvent{
+		"rolled back":      {stEvent(binlogdatapb.VEventType_ROLLBACK)},
+		"no COMMIT at all": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			// customers is ahead, so its rows are held until the COMMIT.
+			unfinished := append([]*binlogdatapb.VEvent{stEvent(binlogdatapb.VEventType_BEGIN), stRow("customers", 99)}, end...)
+			r := stRead(t, []ShardTable{stTable("customers", 12), stTable("orders", 10)}, sp(13), rcStream(
+				nil,
+				soEvents(stFields("customers"), stFields("orders")),
+				stTxn(11, stRow("orders", 1)),
+				soEvents(unfinished...),
+				stTxn(13, stRow("customers", 3)),
+			))
+			require.NoError(t, r.err)
+			assert.Equal(t, []string{"3"}, r.rows["customers"])
+		})
+	}
+}
+
 // The position of a transaction may also come in front of its rows: what a
 // table is sent, and its position, are decided when the transaction ends.
 func TestReadShardTables_APositionInFrontOfItsRowsIsTheSameTransaction(t *testing.T) {

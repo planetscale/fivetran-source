@@ -206,6 +206,12 @@ func (p connectClient) ReadShardTables(ctx context.Context, logger DatabaseLogge
 				if event.FieldEvent != nil {
 					cacheVStreamFields(fieldsByTable, event.FieldEvent.TableName, event.FieldEvent.Fields)
 				}
+			case binlogdatapb.VEventType_BEGIN, binlogdatapb.VEventType_ROLLBACK:
+				// Rows held from a transaction that did not end in a
+				// COMMIT are not part of the next one.
+				for _, s := range states {
+					s.pending = nil
+				}
 			case binlogdatapb.VEventType_ROW:
 				s := byName[normalizeVStreamTableName(event.GetRowEvent().GetTableName())]
 				if s == nil {

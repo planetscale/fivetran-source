@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	psdbconnect "github.com/planetscale/airbyte-source/proto/psdbconnect/v1alpha1"
@@ -155,6 +156,78 @@ func TestSharedStreamThatStopsOnOneShardLeavesTheTablesToTheTableReads(t *testin
 	}, reads)
 }
 
+// The column orders are checked before the first shared stream, and a stream
+// can take long. A table whose column order on a later shard changed in the
+// meantime is not read in that shard's shared stream.
+func TestSharedStreamLeavesOutATableWhoseColumnOrderMovedDuringAnEarlierStream(t *testing.T) {
+	order := []string{"id", "a", "b"}
+	positions := map[string]string{"-80": sharedOld, "80-": sharedOld}
+	state := &lib.SyncState{Keyspaces: map[string]lib.KeyspaceState{
+		"SalesDB": {Streams: map[string]lib.ShardStates{
+			"SalesDB:customers": streamWithProgress(t, order, positions),
+			"SalesDB:orders":    streamWithProgress(t, order, positions),
+			"SalesDB:refunds":   streamWithProgress(t, order, positions),
+		}},
+	}}
+	var reads []string
+	db := newSharedReadClient(&reads)
+	cutOver := false
+	db.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, tableName string) ([]string, error) {
+		if cutOver && shard == "80-" && tableName == "orders" {
+			return []string{"id", "b", "a"}, nil
+		}
+		return order, nil
+	}
+	db.fn = func(call sharedReadCall, tables []lib.ShardTable, onPositions lib.OnShardPositions) (map[string]string, error) {
+		// The migration of orders cuts over on 80- while -80 is read.
+		cutOver = true
+		out := map[string]string{}
+		for _, table := range tables {
+			out[table.Name] = sharedNew
+		}
+		return out, onPositions(out)
+	}
+	tl := sharedReadLogger("customers", "orders", "refunds")
+	var client lib.ConnectClient = db
+	_ = (&Sync{}).Handle(context.Background(), &lib.PlanetScaleSource{}, &client, tl, state, columnOrderSelection("customers", "orders", "refunds"))
+
+	assert.Equal(t, []sharedReadCall{
+		{keyspace: "SalesDB", shard: "-80", tables: []string{"customers@" + sharedOld + " [b,id]", "orders@" + sharedOld + " [b,id]", "refunds@" + sharedOld + " [b,id]"}},
+		{keyspace: "SalesDB", shard: "80-", tables: []string{"customers@" + sharedOld + " [b,id]", "refunds@" + sharedOld + " [b,id]"}},
+	}, db.calls)
+	assert.Equal(t, sharedOld, lastPosition(t, tl.states, "SalesDB:orders", "80-"), "orders was not moved on 80-")
+	assert.True(t, slices.ContainsFunc(tl.infos, func(s string) bool {
+		return strings.HasPrefix(s, "table SalesDB:orders shard 80-: not read in the shared VStream: the column order of shard 80- changed during this sync")
+	}), "%v", tl.infos)
+}
+
+// When the sync is ending (cancelled here; a broken output stream is the
+// same), the shared stream's positions are not sent any more and it is not
+// logged as a stream that stopped: no table is read after it.
+func TestSharedStreamCutByTheEndOfTheSyncSavesAndLogsNothing(t *testing.T) {
+	order := []string{"id", "a", "b"}
+	state := &lib.SyncState{Keyspaces: map[string]lib.KeyspaceState{
+		"SalesDB": {Streams: map[string]lib.ShardStates{
+			"SalesDB:customers": streamWithProgress(t, order, map[string]string{"-": sharedOld}),
+			"SalesDB:orders":    streamWithProgress(t, order, map[string]string{"-": sharedOld}),
+		}},
+	}}
+	var reads []string
+	db := newSharedReadClient(&reads)
+	ctx, cancel := context.WithCancel(context.Background())
+	db.fn = func(call sharedReadCall, tables []lib.ShardTable, onPositions lib.OnShardPositions) (map[string]string, error) {
+		cancel()
+		return map[string]string{"customers": sharedMid, "orders": sharedMid}, context.Canceled
+	}
+	tl := sharedReadLogger("customers", "orders")
+	var client lib.ConnectClient = db
+	_ = (&Sync{}).Handle(ctx, &lib.PlanetScaleSource{}, &client, tl, state, columnOrderSelection("customers", "orders"))
+
+	assert.Empty(t, reads)
+	assert.Empty(t, tl.states)
+	assert.False(t, slices.ContainsFunc(tl.infos, func(s string) bool { return strings.Contains(s, "the shared VStream for") }), "%v", tl.infos)
+}
+
 // A shard's column order is saved by the table's own read, so a table that
 // has none saved yet is still read on its own after the shared stream.
 func TestSharedStreamLeavesATableWithoutASavedColumnOrderToItsOwnRead(t *testing.T) {
@@ -227,6 +300,15 @@ func TestSharedStreamLeavesOutTablesThatNeedTheirOwnRead(t *testing.T) {
 	suspected.Shards["-"].SetSuspectedBinlogExpiration()
 	unread := streamWithProgress(t, order, map[string]string{"-": sharedOld})
 	unread.Shards["-"].MigrationUnread = true
+	// A copy that an earlier sync started: a position and a primary key.
+	resumed := streamWithProgress(t, order, map[string]string{"-": sharedOld})
+	resumedCursor, err := lib.TableCursorToSerializedCursor(&psdbconnect.TableCursor{Keyspace: "SalesDB", Shard: "-", Position: sharedOld, LastKnownPk: testLastKnownPK("42")})
+	require.NoError(t, err)
+	resumed.Shards["-"] = resumedCursor
+	expired := streamWithProgress(t, order, map[string]string{"-": sharedOld})
+	expired.Shards["-"].SetBinlogExpirationError("the binlogs were purged")
+	scanning := streamWithProgress(t, order, map[string]string{"-": sharedOld})
+	scanning.Shards["-"].SchemaScan = &lib.SchemaScanProgress{Position: sharedOld}
 
 	tests := []struct {
 		name   string
@@ -239,6 +321,9 @@ func TestSharedStreamLeavesOutTablesThatNeedTheirOwnRead(t *testing.T) {
 		{"a table with no saved column order", streamWithProgress(t, nil, map[string]string{"-": sharedOld}), true},
 		{"a table with a suspected binlog expiration", suspected, false},
 		{"a table with an unread migration", unread, false},
+		{"a table whose copy was started by an earlier sync", resumed, false},
+		{"a table with a binlog expiration error", expired, false},
+		{"a table with a schema history scan under way", scanning, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

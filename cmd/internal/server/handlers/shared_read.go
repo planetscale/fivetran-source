@@ -19,21 +19,29 @@ type sharedTable struct {
 	stateKey string
 	columns  []string
 	position string
+	// live is the shard's column order as checked at the start, and
+	// unsharded whether the keyspace is (see shardColumnOrderMoved).
+	live      []string
+	unsharded bool
 }
 
 // readSharedStreams reads, for every shard, the tables that can share one
 // VStream (lib.ShardTablesReader), so that the shard's binlog is read once
 // instead of once per table. It only moves the cursors in state forward and
-// checkpoints them; it never fails the sync. The caller reads every table on
-// its own afterwards: a table the shared stream brought up to date has
-// nothing left to read, and every other case (a table that is still being
-// copied, a schema change, a stream that stopped) is handled there.
+// checkpoints them; it never fails the sync. It returns what it read up to
+// the shards' positions (sharedReads): a table that is covered by that needs
+// no read of its own in this sync. The caller reads every other table on its
+// own afterwards, and every other case (a table that is still being copied,
+// a schema change, a stream that stopped) is handled there.
 //
 // A table shares the stream of a shard when its cursor there is a plain
 // binlog position, its column order on the shard is known and unchanged
 // since the cursor was saved, and the shard has every selected column.
 func readSharedStreams(ctx context.Context, psc *lib.PlanetScaleSource, db *lib.ConnectClient, logger Serializer, state *lib.SyncState, schema *fivetransdk.Selection_WithSchema, noteOutput func(error) error, stopped func() bool) sharedReads {
 	done := sharedReads{}
+	// streamsRead: shared streams already read in this sync. Each can take
+	// a long time, so the column orders checked before them are old.
+	streamsRead := 0
 	reader, ok := (*db).(lib.ShardTablesReader)
 	if !ok {
 		return done
@@ -66,7 +74,10 @@ func readSharedStreams(ctx context.Context, psc *lib.PlanetScaleSource, db *lib.
 				if err != nil || tc.Position == "" || tc.LastKnownPk != nil {
 					continue
 				}
-				byShard[shard] = append(byShard[shard], sharedTable{table: table, stateKey: stateKey, columns: columns, position: tc.Position})
+				byShard[shard] = append(byShard[shard], sharedTable{
+					table: table, stateKey: stateKey, columns: columns, position: tc.Position,
+					live: so.live, unsharded: len(streamState.Shards) == 1 && shard == "-",
+				})
 			}
 		}
 
@@ -83,7 +94,24 @@ func readSharedStreams(ctx context.Context, psc *lib.PlanetScaleSource, db *lib.
 			if stopped() {
 				return done
 			}
-			if readSharedStream(ctx, reader, psc, logger, state, ks, shard, tables, noteOutput) {
+			if streamsRead > 0 {
+				// As in the per-table loop: a column added or moved on this
+				// shard while the earlier streams were read would have the
+				// older events decoded against the new order. Such a table
+				// is left to its own read, which checks the order again.
+				tables = slices.DeleteFunc(tables, func(t sharedTable) bool {
+					why := shardColumnOrderMoved(ctx, db, psc, ks.SchemaName, t.table.TableName, shard, t.live, t.unsharded)
+					if why != "" {
+						logger.Info(fmt.Sprintf("table %s shard %s: not read in the shared VStream: %s", t.stateKey, shard, why))
+					}
+					return why != ""
+				})
+				if len(tables) < 2 || stopped() {
+					continue
+				}
+			}
+			streamsRead++
+			if readSharedStream(ctx, reader, psc, logger, state, ks, shard, tables, noteOutput, stopped) {
 				for _, t := range tables {
 					if done[t.stateKey] == nil {
 						done[t.stateKey] = map[string]bool{}
@@ -116,7 +144,7 @@ func (r sharedReads) covers(stateKey string, streamState lib.ShardStates) bool {
 	return true
 }
 
-func readSharedStream(ctx context.Context, reader lib.ShardTablesReader, psc *lib.PlanetScaleSource, logger Serializer, state *lib.SyncState, ks *fivetransdk.SchemaSelection, shard string, tables []sharedTable, noteOutput func(error) error) bool {
+func readSharedStream(ctx context.Context, reader lib.ShardTablesReader, psc *lib.PlanetScaleSource, logger Serializer, state *lib.SyncState, ks *fivetransdk.SchemaSelection, shard string, tables []sharedTable, noteOutput func(error) error, stopped func() bool) bool {
 	byName := make(map[string]sharedTable, len(tables))
 	request := make([]lib.ShardTable, 0, len(tables))
 	for _, t := range tables {
@@ -159,6 +187,11 @@ func readSharedStream(ctx context.Context, reader lib.ShardTablesReader, psc *li
 	}
 
 	positions, err := reader.ReadShardTables(ctx, logger, *psc, ks.SchemaName, shard, request, save)
+	if stopped() {
+		// The sync is ending (cancelled, or the output stream broke):
+		// nothing more can be sent, and no table is read after this.
+		return false
+	}
 	if sErr := save(positions); sErr != nil && err == nil {
 		err = sErr
 	}
