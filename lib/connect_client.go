@@ -884,7 +884,7 @@ func tableCursorFromVStreamRequest(req *vtgatepb.VStreamRequest, tableName strin
 	cursor.Shard = shardGtid.Shard
 	cursor.Keyspace = shardGtid.Keyspace
 	cursor.Position = shardGtid.Gtid
-	cursor.LastKnownPk = lastKnownPKForTable(shardGtid.TablePKs, tableName)
+	cursor.LastKnownPk = lastKnownPKForTable(shardGtid.TablePKs, shardGtid.Keyspace, tableName)
 	return cursor
 }
 
@@ -1138,7 +1138,7 @@ func handleVStreamEvent(tableName string, cursor *psdbconnect.TableCursor, event
 			cacheVStreamFields(fieldsByTable, event.FieldEvent.TableName, event.FieldEvent.Fields)
 		}
 	case binlogdatapb.VEventType_ROW:
-		count, err := handleVStreamRows(tableName, event.RowEvent, fieldsByTable, onResult, onUpdate)
+		count, err := handleVStreamRows(cursor.GetKeyspace(), tableName, event.RowEvent, fieldsByTable, onResult, onUpdate)
 		if err != nil {
 			return cursor, 0, false, err
 		}
@@ -1155,8 +1155,10 @@ func handleVStreamEvent(tableName string, cursor *psdbconnect.TableCursor, event
 	return cursor, 0, false, nil
 }
 
-func handleVStreamRows(tableName string, rowEvent *binlogdatapb.RowEvent, fieldsByTable map[string][]*query.Field, onResult OnResult, onUpdate OnUpdate) (int, error) {
-	if rowEvent == nil || normalizeVStreamTableName(rowEvent.TableName) != tableName {
+// handleVStreamRows sends the rows of rowEvent if they are tableName's (see
+// vstreamEventTable).
+func handleVStreamRows(keyspace, tableName string, rowEvent *binlogdatapb.RowEvent, fieldsByTable map[string][]*query.Field, onResult OnResult, onUpdate OnUpdate) (int, error) {
+	if rowEvent == nil || vstreamEventTable(keyspace, rowEvent.TableName) != tableName {
 		return 0, nil
 	}
 	fields := vstreamFieldsForTable(fieldsByTable, rowEvent.TableName)
@@ -1233,6 +1235,17 @@ func vstreamFieldsForTable(fieldsByTable map[string][]*query.Field, tableName st
 	return fieldsByTable[normalizeVStreamTableName(tableName)]
 }
 
+// vstreamEventTable returns the table a VStream event names. vtgate sends
+// "keyspace.table"; only that keyspace is taken off, because a table's own
+// name may have a dot in it: with normalizeVStreamTableName the rows of
+// `a.b` would count as rows of `b`.
+func vstreamEventTable(keyspace, eventTableName string) string {
+	if keyspace == "" {
+		return normalizeVStreamTableName(eventTableName)
+	}
+	return strings.TrimPrefix(eventTableName, keyspace+".")
+}
+
 func normalizeVStreamTableName(tableName string) string {
 	if idx := strings.LastIndex(tableName, "."); idx >= 0 {
 		return tableName[idx+1:]
@@ -1252,7 +1265,7 @@ func tableCursorFromVGtid(cursor *psdbconnect.TableCursor, vgtid *binlogdatapb.V
 		if shardGtid.Gtid != "" {
 			next.Position = shardGtid.Gtid
 		}
-		next.LastKnownPk = lastKnownPKForTable(shardGtid.TablePKs, tableName)
+		next.LastKnownPk = lastKnownPKForTable(shardGtid.TablePKs, cursor.Keyspace, tableName)
 		if err := validateLastKnownPKFields(next.LastKnownPk, tableName); err != nil {
 			return cursor, err
 		}
@@ -1262,7 +1275,7 @@ func tableCursorFromVGtid(cursor *psdbconnect.TableCursor, vgtid *binlogdatapb.V
 }
 
 func tableCursorFromLastPK(cursor *psdbconnect.TableCursor, event *binlogdatapb.LastPKEvent, tableName string) (*psdbconnect.TableCursor, error) {
-	if event == nil || event.TableLastPK == nil || normalizeVStreamTableName(event.TableLastPK.TableName) != tableName {
+	if event == nil || event.TableLastPK == nil || !copyProgressIsForTable(cursor.GetKeyspace(), event.TableLastPK.TableName, tableName) {
 		return cursor, nil
 	}
 	next := cloneTableCursor(cursor)
@@ -1277,9 +1290,18 @@ func tableCursorFromLastPK(cursor *psdbconnect.TableCursor, event *binlogdatapb.
 	return next, nil
 }
 
-func lastKnownPKForTable(tablePKs []*binlogdatapb.TableLastPK, tableName string) *query.QueryResult {
+// copyProgressIsForTable reports whether the copy progress (a LASTPK event,
+// or a cursor's table PKs) named name is tableName's. vtgate sends the plain
+// table name there, unlike in row and field events; "keyspace.table" is
+// accepted as well. The name is compared as a whole: a table's own name may
+// have a dot in it.
+func copyProgressIsForTable(keyspace, name, tableName string) bool {
+	return name == tableName || (keyspace != "" && name == keyspace+"."+tableName)
+}
+
+func lastKnownPKForTable(tablePKs []*binlogdatapb.TableLastPK, keyspace, tableName string) *query.QueryResult {
 	for _, tablePK := range tablePKs {
-		if tablePK != nil && normalizeVStreamTableName(tablePK.TableName) == tableName {
+		if tablePK != nil && copyProgressIsForTable(keyspace, tablePK.TableName, tableName) {
 			return tablePK.Lastpk
 		}
 	}
