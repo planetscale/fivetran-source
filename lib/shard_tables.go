@@ -66,12 +66,9 @@ type shardTableState struct {
 	position    replication.Position
 	positionStr string
 	// caughtUp: the stream has passed the table's starting position, so
-	// every transaction from here on is new to the table.
+	// every transaction from here on is new to the table. Until then each
+	// row is checked against the table's position (see hasEvent).
 	caughtUp bool
-	// pending are the table's rows of the transaction being received, while
-	// the table is not caught up: whether it has seen the transaction is only
-	// known once the transaction ends.
-	pending []*binlogdatapb.RowEvent
 	// moved: position changed since the last checkpoint.
 	moved bool
 }
@@ -85,10 +82,12 @@ type shardTableState struct {
 //
 // The stream starts at the oldest of the tables' positions. A table whose
 // position is ahead of that is sent only the transactions its own position
-// does not contain: its rows are held back until the transaction ends (its
-// COMMIT, by when its position has arrived), and dropped if the table has it
-// already. Once the stream has passed a table's position, its rows are sent
-// as they arrive. A table's position only moves when a transaction ends.
+// does not contain: vttablet puts the transaction's GTID on each row event
+// (event_gtid), so a row is sent or dropped as it arrives, and no rows are
+// held. A row for such a table without a usable GTID (a vttablet that does
+// not set it) stops the stream. Once the stream has passed a table's
+// position, every row is new to it. A table's position only moves when a
+// transaction ends, so a transaction that is cut moves none.
 //
 // It returns each table's position, by table name; they are valid to save
 // whatever the error. A nil error means that every table reached the shard's
@@ -206,20 +205,26 @@ func (p connectClient) ReadShardTables(ctx context.Context, logger DatabaseLogge
 				if event.FieldEvent != nil {
 					cacheVStreamFields(fieldsByTable, event.FieldEvent.TableName, event.FieldEvent.Fields)
 				}
-			case binlogdatapb.VEventType_BEGIN, binlogdatapb.VEventType_ROLLBACK:
-				// Rows held from a transaction that did not end in a
-				// COMMIT are not part of the next one.
-				for _, s := range states {
-					s.pending = nil
-				}
 			case binlogdatapb.VEventType_ROW:
 				s := byName[vstreamEventTable(keyspace, event.GetRowEvent().GetTableName())]
 				if s == nil {
 					continue
 				}
 				if !s.caughtUp {
-					s.pending = append(s.pending, event.RowEvent)
-					continue
+					has, known := s.hasEvent(event.EventGtid)
+					if !known {
+						// Not sent, and not held until the transaction's
+						// position arrives either: that would take as much
+						// memory as the transaction has rows.
+						if cErr := checkpoint(); cErr != nil {
+							return positions(), cErr
+						}
+						return positions(), fmt.Errorf("%w: a row of table %s, which is ahead of the stream, has no usable transaction GTID (event_gtid %q), so whether the table has it already cannot be told",
+							ErrShardTablesStopped, s.table.Name, event.EventGtid)
+					}
+					if has {
+						continue
+					}
 				}
 				if _, err := handleVStreamRows(keyspace, s.table.Name, event.RowEvent, fieldsByTable, s.table.OnResult, s.table.OnUpdate); err != nil {
 					return positions(), &eventHandlingError{err: err}
@@ -244,17 +249,6 @@ func (p connectClient) ReadShardTables(ctx context.Context, logger DatabaseLogge
 				}
 				for _, s := range states {
 					if !s.caughtUp {
-						// New to the table unless the table's position
-						// contains the transaction.
-						pending := s.pending
-						s.pending = nil
-						if !positionHasTransaction(s.position, streamPosition, next) {
-							for _, rows := range pending {
-								if _, err := handleVStreamRows(keyspace, s.table.Name, rows, fieldsByTable, s.table.OnResult, s.table.OnUpdate); err != nil {
-									return positions(), &eventHandlingError{err: err}
-								}
-							}
-						}
 						if !next.AtLeast(s.position) {
 							// Still behind the table's position (or beside
 							// it): the table keeps its own.
@@ -292,6 +286,21 @@ func (p connectClient) ReadShardTables(ctx context.Context, logger DatabaseLogge
 			return positions(), nil
 		}
 	}
+}
+
+// hasEvent reports whether the table's position contains the transaction of
+// an event, from the GTID vttablet puts on the event (the bare GTID, without
+// the flavor). known is false when the event has none, or when it is not a
+// GTID of the position's flavor.
+func (s *shardTableState) hasEvent(eventGTID string) (has, known bool) {
+	if eventGTID == "" || s.position.GTIDSet == nil {
+		return false, false
+	}
+	gtid, err := replication.ParseGTID(s.position.GTIDSet.Flavor(), eventGTID)
+	if err != nil || gtid == nil {
+		return false, false
+	}
+	return s.position.GTIDSet.ContainsGTID(gtid), true
 }
 
 func newShardTableStates(tables []ShardTable) ([]*shardTableState, map[string]*shardTableState, error) {
@@ -334,22 +343,6 @@ func oldestShardTablePosition(states []*shardTableState) (*shardTableState, erro
 		s.caughtUp = oldest.position.AtLeast(s.position)
 	}
 	return oldest, nil
-}
-
-// positionHasTransaction reports whether have contains the transaction that
-// moved the stream from prev to cur. With MySQL GTID sets that is exact: the
-// GTIDs cur added to prev. Otherwise (an event that added none, or
-// position sets of another flavor) it is whether have contains all of cur,
-// which can send a table a transaction again but never leaves one out.
-func positionHasTransaction(have, prev, cur replication.Position) bool {
-	curSet, ok := cur.GTIDSet.(replication.Mysql56GTIDSet)
-	prevSet, okPrev := prev.GTIDSet.(replication.Mysql56GTIDSet)
-	if ok && okPrev && !prev.IsZero() {
-		if added := curSet.Difference(prevSet); !added.Empty() {
-			return have.GTIDSet.Contains(added)
-		}
-	}
-	return have.AtLeast(cur)
 }
 
 func shardTableNames(tables []ShardTable) []string {

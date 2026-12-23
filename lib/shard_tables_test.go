@@ -13,7 +13,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/sqltypes"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	"vitess.io/vitess/go/vt/proto/query"
@@ -97,17 +96,26 @@ func stEvent(eventType binlogdatapb.VEventType) *binlogdatapb.VEvent {
 	return &binlogdatapb.VEvent{Type: eventType}
 }
 
+// stStamp puts transaction n's GTID on its events, as vttablet does: the
+// bare GTID, without the flavor.
+func stStamp(n int, events ...*binlogdatapb.VEvent) []*binlogdatapb.VEvent {
+	for _, event := range events {
+		event.EventGtid = fmt.Sprintf("%s:%d", stepOverUUID, n)
+	}
+	return events
+}
+
 // stTxn is a transaction as vtgate sends it: BEGIN, the rows, the position
 // and the COMMIT.
 func stTxn(n int, rows ...*binlogdatapb.VEvent) *vtgatepb.VStreamResponse {
-	events := append([]*binlogdatapb.VEvent{stEvent(binlogdatapb.VEventType_BEGIN)}, rows...)
+	events := append([]*binlogdatapb.VEvent{stEvent(binlogdatapb.VEventType_BEGIN)}, stStamp(n, rows...)...)
 	return soEvents(append(events, soVGTID(n), stEvent(binlogdatapb.VEventType_COMMIT))...)
 }
 
 // stOldTxn is a transaction with its position in front, as older vttablets
 // sent it.
 func stOldTxn(n int, rows ...*binlogdatapb.VEvent) *vtgatepb.VStreamResponse {
-	events := append([]*binlogdatapb.VEvent{soVGTID(n), stEvent(binlogdatapb.VEventType_BEGIN)}, rows...)
+	events := append([]*binlogdatapb.VEvent{soVGTID(n), stEvent(binlogdatapb.VEventType_BEGIN)}, stStamp(n, rows...)...)
 	return soEvents(append(events, stEvent(binlogdatapb.VEventType_COMMIT))...)
 }
 
@@ -170,8 +178,7 @@ func TestReadShardTables_ATableIsSentATransactionItsPositionDoesNotContain(t *te
 	assert.Equal(t, map[string]string{"customers": sp(13), "orders": sp(13)}, r.positions)
 }
 
-// Each transaction is decided on its own: the rows held for one are not
-// sent again with the next.
+// Each transaction is decided on its own.
 func TestReadShardTables_EachTransactionATableLacksIsSentOnce(t *testing.T) {
 	// customers has transaction 13 but neither 11 nor 12.
 	customers := ShardTable{Name: "customers", Columns: []string{"id", "name"}, Position: fmt.Sprintf("MySQL56/%s:1-10:13", stepOverUUID)}
@@ -186,29 +193,6 @@ func TestReadShardTables_EachTransactionATableLacksIsSentOnce(t *testing.T) {
 	require.NoError(t, r.err)
 	assert.Equal(t, []string{"1", "2", "4"}, r.rows["customers"])
 	assert.Equal(t, map[string]string{"customers": sp(14), "orders": sp(14)}, r.positions)
-}
-
-// The rows of a transaction that was rolled back, or that never got its
-// COMMIT, are not sent with the transaction after it.
-func TestReadShardTables_RowsOfATransactionWithoutACommitAreDropped(t *testing.T) {
-	for name, end := range map[string][]*binlogdatapb.VEvent{
-		"rolled back":      {stEvent(binlogdatapb.VEventType_ROLLBACK)},
-		"no COMMIT at all": nil,
-	} {
-		t.Run(name, func(t *testing.T) {
-			// customers is ahead, so its rows are held until the COMMIT.
-			unfinished := append([]*binlogdatapb.VEvent{stEvent(binlogdatapb.VEventType_BEGIN), stRow("customers", 99)}, end...)
-			r := stRead(t, []ShardTable{stTable("customers", 12), stTable("orders", 10)}, sp(13), rcStream(
-				nil,
-				soEvents(stFields("customers"), stFields("orders")),
-				stTxn(11, stRow("orders", 1)),
-				soEvents(unfinished...),
-				stTxn(13, stRow("customers", 3)),
-			))
-			require.NoError(t, r.err)
-			assert.Equal(t, []string{"3"}, r.rows["customers"])
-		})
-	}
 }
 
 // The position of a transaction may also come in front of its rows: what a
@@ -263,19 +247,65 @@ func TestReadShardTables_ATableAheadKeepsItsPositionWhenTheStreamStopsBehindIt(t
 	assert.Equal(t, []map[string]string{{"orders": sp(11)}}, r.checkpoints, "only the table that moved")
 }
 
-// The rows of a transaction whose position never arrived are not sent to a
-// table that could have had it already.
-func TestReadShardTables_ACutTransactionIsNotSentToATableThatIsAhead(t *testing.T) {
-	r := stRead(t, []ShardTable{stTable("customers", 12), stTable("orders", 10)}, sp(20), rcStream(
+// A transaction that is cut moves no table. What a table that is ahead was
+// sent of it is decided per row: the rows of a transaction it has are not
+// sent, and those of one it lacks are sent again by the next read.
+func TestReadShardTables_ACutTransactionIsDecidedPerRowForATableThatIsAhead(t *testing.T) {
+	for n, want := range map[int][]string{11: nil, 13: {"1"}} {
+		// customers has transactions up to 12.
+		cut := append([]*binlogdatapb.VEvent{stEvent(binlogdatapb.VEventType_BEGIN)}, stStamp(n, stRow("customers", 1))...)
+		r := stRead(t, []ShardTable{stTable("customers", 12), stTable("orders", 10)}, sp(20), rcStream(
+			nil,
+			soEvents(stFields("customers"), stFields("orders")),
+			soEvents(append(cut, soVGTID(n))...),
+		))
+		require.ErrorIs(t, r.err, ErrShardTablesStopped)
+		assert.ErrorIs(t, r.err, errStreamEnded)
+		assert.Equal(t, want, r.rows["customers"], "transaction %d", n)
+		assert.Equal(t, map[string]string{"customers": sp(12), "orders": sp(10)}, r.positions)
+		assert.Empty(t, r.checkpoints)
+	}
+}
+
+// Without the transaction's GTID on a row, whether a table that is ahead has
+// the row already cannot be told when it arrives. The stream stops: the row
+// is not sent, no rows are held, and no position moves for the transaction.
+func TestReadShardTables_ARowWithoutAUsableGTIDForATableThatIsAheadStopsTheStream(t *testing.T) {
+	for name, eventGTID := range map[string]string{
+		"no GTID":                "",
+		"not a GTID":             "garbage",
+		"the GTID with a flavor": "MySQL56/" + stepOverUUID + ":12",
+	} {
+		t.Run(name, func(t *testing.T) {
+			row := stRow("customers", 2)
+			row.EventGtid = eventGTID
+			r := stRead(t, []ShardTable{stTable("customers", 15), stTable("orders", 10)}, sp(20), rcStream(
+				nil,
+				soEvents(stFields("customers"), stFields("orders")),
+				stTxn(11, stRow("orders", 1), stRow("customers", 1)),
+				soEvents(stEvent(binlogdatapb.VEventType_BEGIN), row, soVGTID(12), stEvent(binlogdatapb.VEventType_COMMIT)),
+				stTxn(13, stRow("orders", 3)),
+			))
+			require.ErrorIs(t, r.err, ErrShardTablesStopped)
+			assert.Contains(t, r.err.Error(), "a row of table customers, which is ahead of the stream, has no usable transaction GTID")
+			assert.Equal(t, map[string][]string{"orders": {"1"}}, r.rows)
+			assert.Equal(t, map[string]string{"customers": sp(15), "orders": sp(11)}, r.positions)
+			assert.Equal(t, []map[string]string{{"orders": sp(11)}}, r.checkpoints)
+		})
+	}
+}
+
+// A table the stream has caught up with needs no GTID on its rows: every
+// row is new to it.
+func TestReadShardTables_RowsWithoutAGTIDAreSentToTablesThatAreNotAhead(t *testing.T) {
+	row := stRow("customers", 1)
+	r := stRead(t, []ShardTable{stTable("customers", 10), stTable("orders", 10)}, sp(11), rcStream(
 		nil,
 		soEvents(stFields("customers"), stFields("orders")),
-		soEvents(stEvent(binlogdatapb.VEventType_BEGIN), stRow("customers", 1), soVGTID(11)),
+		soEvents(stEvent(binlogdatapb.VEventType_BEGIN), row, soVGTID(11), stEvent(binlogdatapb.VEventType_COMMIT)),
 	))
-	require.ErrorIs(t, r.err, ErrShardTablesStopped)
-	assert.ErrorIs(t, r.err, errStreamEnded)
-	assert.Empty(t, r.rows)
-	assert.Equal(t, map[string]string{"customers": sp(12), "orders": sp(10)}, r.positions)
-	assert.Empty(t, r.checkpoints)
+	require.NoError(t, r.err)
+	assert.Equal(t, []string{"1"}, r.rows["customers"])
 }
 
 // A DDL's position arrives just before it: the shared stream stops in front
@@ -355,37 +385,8 @@ func TestReadShardTables_ARowCallbackErrorIsNotAStreamError(t *testing.T) {
 	assert.Equal(t, map[string]string{"customers": sp(10), "orders": sp(10)}, r.positions)
 }
 
-func TestPositionHasTransaction(t *testing.T) {
-	uuid := stepOverUUID
-	tests := []struct {
-		name            string
-		have, prev, cur string
-		want            bool
-	}{
-		{"behind", sp(10), sp(10), sp(11), false},
-		{"has it", sp(12), sp(10), sp(11), true},
-		{"exactly there", sp(11), sp(10), sp(11), true},
-		{"has a later one but not this one", fmt.Sprintf("MySQL56/%s:1-10:12", uuid), sp(10), sp(11), false},
-		{"has this one but not an earlier one", fmt.Sprintf("MySQL56/%s:1-10:12", uuid), sp(11), sp(12), true},
-		{"an event that added no GTID", sp(12), sp(11), sp(11), true},
-		{"an event that added no GTID, behind", sp(10), sp(11), sp(11), false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, positionHasTransaction(mustPosition(t, tt.have), mustPosition(t, tt.prev), mustPosition(t, tt.cur)))
-		})
-	}
-}
-
-func mustPosition(t *testing.T, s string) replication.Position {
-	t.Helper()
-	p, err := replication.DecodePosition(s)
-	require.NoError(t, err)
-	return p
-}
-
-// An update that was held for a table that is ahead is sent as an update.
-func TestReadShardTables_AHeldUpdateIsSentAsAnUpdate(t *testing.T) {
+// An update for a table that is ahead is sent as an update.
+func TestReadShardTables_AnUpdateForATableThatIsAheadIsSentAsAnUpdate(t *testing.T) {
 	var updates []string
 	// customers has transaction 12 but not 11.
 	customers := ShardTable{
