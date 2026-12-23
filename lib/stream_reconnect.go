@@ -25,8 +25,11 @@ const codeClusterEvent = codes.Code(vtrpcpb.Code_CLUSTER_EVENT)
 // streamReconnect is how Read reconnects a VStream after a transient error
 // (see IsTransientStreamError): after a backoff that starts at initialBackoff
 // and doubles up to maxBackoff, for at most budget after the first transient
-// error since the stream last made progress. Once the budget is used up Read
-// fails the way it did before reconnects existed. Tests replace now and sleep.
+// error of an outage. Progress starts a new budget, and so does a stream that
+// ended without a transient error or that ran for longer than the budget
+// (see reconnectRetry.restart and outlivedBudget). Once the budget is used
+// up Read fails the way it did before reconnects existed. Tests replace now
+// and sleep.
 type streamReconnect struct {
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
