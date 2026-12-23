@@ -116,7 +116,7 @@ var converters = map[fivetransdk.DataType]ConverterFunc{
 		// The DATE type is used for values with a date part but no time part.
 		// MySQL retrieves and displays DATE values in 'YYYY-MM-DD' format.
 		// The supported range is '1000-01-01' to '9999-12-31'.
-		t, err := time.Parse(time.DateOnly, value.ToString())
+		t, err := parseTime(time.DateOnly, value)
 		if err != nil {
 			return nil, errors.Wrap(err, "failed to serialize DataType_NAIVE_DATE")
 		}
@@ -129,7 +129,7 @@ var converters = map[fivetransdk.DataType]ConverterFunc{
 		// MySQL retrieves and displays DATETIME values in 'YYYY-MM-DD hh:mm:ss' format.
 		// The supported range is '1000-01-01 00:00:00' to '9999-12-31 23:59:59'.
 
-		t, err := time.Parse(time.DateTime, value.ToString())
+		t, err := parseTime(time.DateTime, value)
 		if err != nil {
 			return nil, errors.Wrap(err, "failed to serialize DataType_NAIVE_DATETIME")
 		}
@@ -141,17 +141,9 @@ var converters = map[fivetransdk.DataType]ConverterFunc{
 		// The TIMESTAMP data type is used for values that contain both date and time parts.
 		// TIMESTAMP has a range of '1970-01-01 00:00:01' UTC to '2038-01-19 03:14:07' UTC.
 
-		// Check for zero date
-		var t time.Time
-		if strings.Contains(value.ToString(), "0000-00-0") {
-			// Use zero epoch time to represent non-null zero date
-			t = time.Unix(0, 0).UTC()
-		} else {
-			var err error
-			t, err = time.Parse("2006-01-02 15:04:05", value.ToString())
-			if err != nil {
-				return nil, errors.Wrap(err, "failed to serialize DataType_UTC_DATETIME")
-			}
+		t, err := parseTime(time.DateTime, value)
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to serialize DataType_UTC_DATETIME")
 		}
 		return &fivetransdk.ValueType{
 			Inner: &fivetransdk.ValueType_UtcDatetime{UtcDatetime: timestamppb.New(t)},
@@ -236,6 +228,15 @@ func bitBytesToInt64(b []byte) (int64, error) {
 	}
 
 	return int64(u), nil
+}
+
+// parseTime parses a DATE, DATETIME or TIMESTAMP value. Zero dates, such as '0000-00-00 00:00:00', become the epoch.
+func parseTime(layout string, value sqltypes.Value) (time.Time, error) {
+	if strings.Contains(value.ToString(), "0000-00-0") {
+		// Use zero epoch time to represent non-null zero date
+		return time.Unix(0, 0).UTC(), nil
+	}
+	return time.Parse(layout, value.ToString())
 }
 
 func GetConverter(dataType fivetransdk.DataType) (ConverterFunc, error) {

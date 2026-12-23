@@ -895,19 +895,16 @@ func TestRecordReturnsRowSerializationError(t *testing.T) {
 	assert.NotContains(t, err.Error(), "42")
 }
 
-// Without a zero-date conversion, zero and partial-zero DATE/DATETIME values
-// are not converted (no destination value changes); they raise a
+// Partial-zero DATE/DATETIME values are not converted; they raise a
 // RowSerializationError, which the sync handler turns into the value Task.
-func TestZeroDatesRaiseRowSerializationError(t *testing.T) {
+func TestPartialZeroDatesRaiseRowSerializationError(t *testing.T) {
 	for _, tc := range []struct {
 		name, colType string
 		fivetranType  fivetransdk.DataType
 		vitessType    querypb.Type
 		value         string
 	}{
-		{"zero date", "date", fivetransdk.DataType_NAIVE_DATE, querypb.Type_DATE, "0000-00-00"},
 		{"partial zero date", "date", fivetransdk.DataType_NAIVE_DATE, querypb.Type_DATE, "2024-00-15"},
-		{"zero datetime", "datetime", fivetransdk.DataType_NAIVE_DATETIME, querypb.Type_DATETIME, "0000-00-00 00:00:00"},
 		{"partial zero datetime", "datetime", fivetransdk.DataType_NAIVE_DATETIME, querypb.Type_DATETIME, "2024-05-00 10:00:00"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
