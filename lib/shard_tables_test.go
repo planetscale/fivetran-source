@@ -488,3 +488,29 @@ func TestReadShardTables_AnOtherEventMovesThePositions(t *testing.T) {
 	require.NoError(t, r.err)
 	assert.Equal(t, map[string]string{"customers": sp(12), "orders": sp(12)}, r.positions)
 }
+
+// The copy progress of a table is matched by its whole name too: `a.b` has
+// its own, and it is not `b`'s.
+func TestCopyProgressIsMatchedByTheWholeTableName(t *testing.T) {
+	lastPK := sqltypes.ResultToProto3(sqltypes.MakeTestResult(sqltypes.MakeTestFields("id", "int64"), "7"))
+	cursor := &psdbconnect.TableCursor{Keyspace: "ks", Shard: "-", Position: sp(10)}
+	for _, tt := range []struct {
+		eventTable, table string
+		want              bool
+	}{
+		{"a.b", "a.b", true},
+		{"ks.a.b", "a.b", true},
+		{"a.b", "b", false},
+		{"ks.a.b", "b", false},
+		{"b", "b", true},
+		{"ks.b", "b", true},
+	} {
+		name := tt.eventTable + " for " + tt.table
+		next, err := tableCursorFromLastPK(cursor, &binlogdatapb.LastPKEvent{TableLastPK: &binlogdatapb.TableLastPK{TableName: tt.eventTable, Lastpk: lastPK}}, tt.table)
+		require.NoError(t, err, name)
+		assert.Equal(t, tt.want, next.LastKnownPk != nil, name)
+
+		got := lastKnownPKForTable([]*binlogdatapb.TableLastPK{{TableName: tt.eventTable, Lastpk: lastPK}}, "ks", tt.table)
+		assert.Equal(t, tt.want, got != nil, name)
+	}
+}
