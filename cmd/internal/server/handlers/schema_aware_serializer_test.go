@@ -951,11 +951,13 @@ func TestPartialZeroDatesRaiseRowSerializationError(t *testing.T) {
 }
 
 // Zero DATE/DATETIME values load as NULL, or as the epoch in a primary key.
+// Zero TIMESTAMP values always load as the epoch (see #117).
 func TestZeroDatesLoadAsNullOrEpoch(t *testing.T) {
 	null := &fivetransdk.ValueType{Inner: &fivetransdk.ValueType_Null{Null: true}}
 	epoch := timestamppb.New(time.Unix(0, 0))
 	epochDate := &fivetransdk.ValueType{Inner: &fivetransdk.ValueType_NaiveDate{NaiveDate: epoch}}
 	epochDatetime := &fivetransdk.ValueType{Inner: &fivetransdk.ValueType_NaiveDatetime{NaiveDatetime: epoch}}
+	epochTimestamp := &fivetransdk.ValueType{Inner: &fivetransdk.ValueType_UtcDatetime{UtcDatetime: epoch}}
 
 	for _, tc := range []struct {
 		name         string
@@ -970,6 +972,7 @@ func TestZeroDatesLoadAsNullOrEpoch(t *testing.T) {
 		{"datetime", fivetransdk.DataType_NAIVE_DATETIME, querypb.Type_DATETIME, "0000-00-00 00:00:00", false, null},
 		{"datetime primary key", fivetransdk.DataType_NAIVE_DATETIME, querypb.Type_DATETIME, "0000-00-00 00:00:00", true, epochDatetime},
 		{"datetime(3) primary key", fivetransdk.DataType_NAIVE_DATETIME, querypb.Type_DATETIME, "0000-00-00 00:00:00.000", true, epochDatetime},
+		{"timestamp", fivetransdk.DataType_UTC_DATETIME, querypb.Type_TIMESTAMP, "0000-00-00 00:00:00", false, epochTimestamp},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &fivetransdk.Schema{
