@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -24,8 +25,11 @@ const codeClusterEvent = codes.Code(vtrpcpb.Code_CLUSTER_EVENT)
 // streamReconnect is how Read reconnects a VStream after a transient error
 // (see IsTransientStreamError): after a backoff that starts at initialBackoff
 // and doubles up to maxBackoff, for at most budget after the first transient
-// error since the stream last made progress. Once the budget is used up Read
-// fails the way it did before reconnects existed. Tests replace now and sleep.
+// error of an outage. Progress starts a new budget, and so does a stream that
+// ended without a transient error or that ran for longer than the budget
+// (see reconnectRetry.restart and outlivedBudget). Once the budget is used
+// up Read fails the way it did before reconnects existed. Tests replace now
+// and sleep.
 type streamReconnect struct {
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
@@ -57,16 +61,43 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 // reconnectRetry tracks the reconnects of one Read.
 type reconnectRetry struct {
 	policy streamReconnect
-	// started is the time of the first transient error since the stream
-	// last made progress; zero if there was none.
+	// started is the time of the first transient error since the last
+	// restart (see restart); zero if there was none.
 	started time.Time
 	// attempt counts the reconnects since then.
 	attempt int
+	// outlived counts the budgets started by outlivedBudget since the last
+	// restart.
+	outlived int
 }
 
-// progressed starts a new budget: the stream moved since the last error.
-func (r *reconnectRetry) progressed() {
+// maxOutlivedBudgets caps the new budgets a Read gets from streams that ran
+// for longer than the budget before they failed, without any progress in
+// between (see outlivedBudget).
+const maxOutlivedBudgets = 3
+
+// restart starts a new budget. Read does so when a reconnect kept progress,
+// and when a stream ended without a transient error: the reconnects before
+// it worked, so a later error is a new outage, with its own budget.
+func (r *reconnectRetry) restart() {
+	r.started, r.attempt, r.outlived = time.Time{}, 0, 0
+}
+
+// outlivedBudget starts a new budget when the stream that just failed with a
+// transient error had run for at least the budget: the reconnect that opened
+// it worked, so this is a new outage. Read windows grow to an hour, so a
+// stream can recover, stay quiet for minutes and be cut again in the same
+// window, without progress and without ending in between.
+//
+// An attempt that hangs for that long before it fails looks the same, so it
+// only counts maxOutlivedBudgets times in a row: after that the budget is
+// only started again by restart.
+func (r *reconnectRetry) outlivedBudget(ran time.Duration) {
+	if r.started.IsZero() || ran < r.policy.budget || r.outlived >= maxOutlivedBudgets {
+		return
+	}
 	r.started, r.attempt = time.Time{}, 0
+	r.outlived++
 }
 
 // next returns the backoff before the next reconnect, or false once that
@@ -110,6 +141,15 @@ var permanentStreamErrorText = []string{
 	"authentication handshake failed",
 }
 
+// cutStreamErrorText marks the Internal errors grpc-go returns for an HTTP/2
+// stream that was closed or reset without gRPC's trailers (see
+// IsTransientStreamError).
+var cutStreamErrorText = []string{
+	io.ErrUnexpectedEOF.Error(),
+	"server closed the stream without sending trailers",
+	"stream terminated by RST_STREAM with error code: INTERNAL_ERROR",
+}
+
 // IsTransientStreamError reports whether err, from opening or reading a
 // VStream (or the position check), is one a reconnect from the last position
 // the stream received is expected to fix within a minute:
@@ -132,13 +172,22 @@ var permanentStreamErrorText = []string{
 //     and then handles it as before.
 //   - errStreamEnded: vtgate ended the stream cleanly before the stop
 //     position (a vtgate draining for a rollout).
+//   - codes.Internal with one of cutStreamErrorText: the HTTP/2 stream of a
+//     long VStream was closed without gRPC's trailers, as a proxy or load
+//     balancer on the way does. grpc-go reports that as Internal, not
+//     Unavailable: "unexpected EOF" when the cut is inside a message,
+//     "server closed the stream without sending trailers" when it is between
+//     two messages (or inside a message's header), and "stream terminated by
+//     RST_STREAM with error code: INTERNAL_ERROR" when the stream is reset.
+//     A message that was cut is dropped; the reconnect resumes from the last
+//     position received.
 //
 // Anything else is not: the read window's own DeadlineExceeded (Read has its
 // timeout handling), Canceled and DeadlineExceeded of the sync, Unknown (for
 // example "vstream ended unexpectedly", which can hide anything),
 // FailedPrecondition (purged binary logs, schema incompatibility), shard not
-// found, InvalidArgument, Internal, authentication errors, and errors from
-// handling events (eventHandlingError).
+// found, InvalidArgument, any other Internal, authentication errors, and
+// errors from handling events (eventHandlingError).
 func IsTransientStreamError(err error) bool {
 	if err == nil {
 		return false
@@ -171,6 +220,13 @@ func IsTransientStreamError(err error) bool {
 			}
 		}
 		return true
+	case codes.Internal:
+		for _, text := range cutStreamErrorText {
+			if strings.Contains(s.Message(), text) {
+				return true
+			}
+		}
+		return false
 	case codes.Canceled, codes.Unknown:
 		return tabletNotFoundForVStream.MatchString(err.Error())
 	default:
