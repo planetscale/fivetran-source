@@ -3,12 +3,10 @@ package handlers
 import (
 	"math"
 	"testing"
-	"time"
 
 	fivetransdk "github.com/planetscale/fivetran-source/fivetran_sdk.v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/types/known/timestamppb"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 )
@@ -129,34 +127,4 @@ func TestLongConverter_BitOverflow(t *testing.T) {
 	_, err = converter(sqltypes.MakeTrusted(querypb.Type_BIT, []byte{0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "uses 9 bytes")
-}
-
-func TestDateConverters_ZeroDatesBecomeEpoch(t *testing.T) {
-	epoch := timestamppb.New(time.Unix(0, 0))
-	naiveDate := &fivetransdk.ValueType{Inner: &fivetransdk.ValueType_NaiveDate{NaiveDate: epoch}}
-	naiveDatetime := &fivetransdk.ValueType{Inner: &fivetransdk.ValueType_NaiveDatetime{NaiveDatetime: epoch}}
-	utcDatetime := &fivetransdk.ValueType{Inner: &fivetransdk.ValueType_UtcDatetime{UtcDatetime: epoch}}
-
-	tests := []struct {
-		name         string
-		fivetranType fivetransdk.DataType
-		mysqlType    querypb.Type
-		value        string
-		want         *fivetransdk.ValueType
-	}{
-		{"date", fivetransdk.DataType_NAIVE_DATE, querypb.Type_DATE, "0000-00-00", naiveDate},
-		{"datetime", fivetransdk.DataType_NAIVE_DATETIME, querypb.Type_DATETIME, "0000-00-00 00:00:00", naiveDatetime},
-		{"datetime(3)", fivetransdk.DataType_NAIVE_DATETIME, querypb.Type_DATETIME, "0000-00-00 00:00:00.000", naiveDatetime},
-		{"timestamp", fivetransdk.DataType_UTC_DATETIME, querypb.Type_TIMESTAMP, "0000-00-00 00:00:00", utcDatetime},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			converter, err := GetConverter(tt.fivetranType)
-			require.NoError(t, err)
-			got, err := converter(sqltypes.MakeTrusted(tt.mysqlType, []byte(tt.value)))
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, got)
-		})
-	}
 }

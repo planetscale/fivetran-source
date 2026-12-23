@@ -502,10 +502,15 @@ func (l *schemaAwareSerializer) generateRecordSerializer(table *fivetransdk.Tabl
 							return nil, err
 						}
 					} else {
-						serializers[colName], err = GetConverter(columnWithSchema.Type)
+						converter, err := GetConverter(columnWithSchema.Type)
 						if err != nil {
 							return nil, err
 						}
+						switch columnWithSchema.Type {
+						case fivetransdk.DataType_NAIVE_DATE, fivetransdk.DataType_NAIVE_DATETIME:
+							converter = withZeroDates(converter, columnWithSchema.PrimaryKey)
+						}
+						serializers[colName] = converter
 					}
 
 					if columnWithSchema.PrimaryKey {
