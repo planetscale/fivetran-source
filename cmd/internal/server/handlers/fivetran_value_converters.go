@@ -238,6 +238,23 @@ func bitBytesToInt64(b []byte) (int64, error) {
 	return int64(u), nil
 }
 
+// withZeroDates makes a DATE or DATETIME converter load zero dates ('0000-00-00') as NULL,
+// or as 1970-01-01 in a primary key, which can't be NULL.
+func withZeroDates(converter ConverterFunc, primaryKey bool) ConverterFunc {
+	return func(value sqltypes.Value) (*fivetransdk.ValueType, error) {
+		timePart, isZeroDate := strings.CutPrefix(value.ToString(), "0000-00-00")
+		if !isZeroDate {
+			return converter(value)
+		}
+		if primaryKey {
+			return converter(sqltypes.MakeTrusted(value.Type(), []byte("1970-01-01"+timePart)))
+		}
+		return &fivetransdk.ValueType{
+			Inner: &fivetransdk.ValueType_Null{Null: true},
+		}, nil
+	}
+}
+
 func GetConverter(dataType fivetransdk.DataType) (ConverterFunc, error) {
 	converter, ok := converters[dataType]
 	if !ok {

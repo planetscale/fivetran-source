@@ -895,20 +895,19 @@ func TestRecordReturnsRowSerializationError(t *testing.T) {
 	assert.NotContains(t, err.Error(), "42")
 }
 
-// Without a zero-date conversion, zero and partial-zero DATE/DATETIME values
-// are not converted (no destination value changes); they raise a
+// Partial-zero DATE/DATETIME values are not converted; they raise a
 // RowSerializationError, which the sync handler turns into the value Task.
-func TestZeroDatesRaiseRowSerializationError(t *testing.T) {
+func TestPartialZeroDatesRaiseRowSerializationError(t *testing.T) {
 	for _, tc := range []struct {
 		name, colType string
 		fivetranType  fivetransdk.DataType
 		vitessType    querypb.Type
 		value         string
 	}{
-		{"zero date", "date", fivetransdk.DataType_NAIVE_DATE, querypb.Type_DATE, "0000-00-00"},
 		{"partial zero date", "date", fivetransdk.DataType_NAIVE_DATE, querypb.Type_DATE, "2024-00-15"},
-		{"zero datetime", "datetime", fivetransdk.DataType_NAIVE_DATETIME, querypb.Type_DATETIME, "0000-00-00 00:00:00"},
+		{"zero year and month", "date", fivetransdk.DataType_NAIVE_DATE, querypb.Type_DATE, "0000-00-05"},
 		{"partial zero datetime", "datetime", fivetransdk.DataType_NAIVE_DATETIME, querypb.Type_DATETIME, "2024-05-00 10:00:00"},
+		{"zero year and month datetime", "datetime", fivetransdk.DataType_NAIVE_DATETIME, querypb.Type_DATETIME, "0000-00-05 10:11:12"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &fivetransdk.Schema{
@@ -947,6 +946,55 @@ func TestZeroDatesRaiseRowSerializationError(t *testing.T) {
 				`has a value that can't be converted for Fivetran. Find values that are incompatible with the datatype.`, task)
 			assert.NotContains(t, task, tc.value)
 			assert.NotContains(t, task, "4242")
+		})
+	}
+}
+
+// Zero DATE/DATETIME values load as NULL, or as the epoch in a primary key.
+// Zero TIMESTAMP values always load as the epoch (see #117).
+func TestZeroDatesLoadAsNullOrEpoch(t *testing.T) {
+	null := &fivetransdk.ValueType{Inner: &fivetransdk.ValueType_Null{Null: true}}
+	epoch := timestamppb.New(time.Unix(0, 0))
+	epochDate := &fivetransdk.ValueType{Inner: &fivetransdk.ValueType_NaiveDate{NaiveDate: epoch}}
+	epochDatetime := &fivetransdk.ValueType{Inner: &fivetransdk.ValueType_NaiveDatetime{NaiveDatetime: epoch}}
+	epochTimestamp := &fivetransdk.ValueType{Inner: &fivetransdk.ValueType_UtcDatetime{UtcDatetime: epoch}}
+
+	for _, tc := range []struct {
+		name         string
+		fivetranType fivetransdk.DataType
+		vitessType   querypb.Type
+		value        string
+		primaryKey   bool
+		want         *fivetransdk.ValueType
+	}{
+		{"date", fivetransdk.DataType_NAIVE_DATE, querypb.Type_DATE, "0000-00-00", false, null},
+		{"date primary key", fivetransdk.DataType_NAIVE_DATE, querypb.Type_DATE, "0000-00-00", true, epochDate},
+		{"datetime", fivetransdk.DataType_NAIVE_DATETIME, querypb.Type_DATETIME, "0000-00-00 00:00:00", false, null},
+		{"datetime primary key", fivetransdk.DataType_NAIVE_DATETIME, querypb.Type_DATETIME, "0000-00-00 00:00:00", true, epochDatetime},
+		{"datetime(3) primary key", fivetransdk.DataType_NAIVE_DATETIME, querypb.Type_DATETIME, "0000-00-00 00:00:00.000", true, epochDatetime},
+		{"timestamp", fivetransdk.DataType_UTC_DATETIME, querypb.Type_TIMESTAMP, "0000-00-00 00:00:00", false, epochTimestamp},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &fivetransdk.Schema{
+				Name: "prod_main",
+				Tables: []*fivetransdk.Table{{
+					Name:    "events",
+					Columns: []*fivetransdk.Column{{Name: "happened", Type: tc.fivetranType, PrimaryKey: tc.primaryKey}},
+				}},
+			}
+			row := &sqltypes.Result{
+				Fields: []*querypb.Field{{Name: "happened", Type: tc.vitessType}},
+				Rows:   [][]sqltypes.Value{{sqltypes.MakeTrusted(tc.vitessType, []byte(tc.value))}},
+			}
+			sender := &testLogSender{}
+			l := NewSchemaAwareSerializer(sender, "", false, &fivetransdk.SchemaList{Schemas: []*fivetransdk.Schema{s}}, map[string]map[string]map[string]ValueMap{})
+			err := l.Record(row,
+				&fivetransdk.SchemaSelection{Included: true, SchemaName: "prod_main"},
+				&fivetransdk.TableSelection{Included: true, TableName: "events", Columns: map[string]bool{"happened": true}},
+				lib.OpType_Insert)
+			require.NoError(t, err)
+			record := sender.lastResponse.Operation.(*fivetransdk.UpdateResponse_Record).Record
+			assert.Equal(t, tc.want, record.Data["happened"])
 		})
 	}
 }
