@@ -201,6 +201,102 @@ func TestSharedStreamLeavesOutATableWhoseColumnOrderMovedDuringAnEarlierStream(t
 	}), "%v", tl.infos)
 }
 
+// The order is read again right before every shared stream, the first one
+// too: the check of the first table is old by the time the last one is done.
+func TestSharedStreamLeavesOutATableWhoseColumnOrderMovedBeforeTheFirstStream(t *testing.T) {
+	order := []string{"id", "a", "b"}
+	positions := map[string]string{"-80": sharedOld, "80-": sharedOld}
+	state := &lib.SyncState{Keyspaces: map[string]lib.KeyspaceState{
+		"SalesDB": {Streams: map[string]lib.ShardStates{
+			"SalesDB:customers": streamWithProgress(t, order, positions),
+			"SalesDB:orders":    streamWithProgress(t, order, positions),
+			"SalesDB:refunds":   streamWithProgress(t, order, positions),
+		}},
+	}}
+	var reads []string
+	db := newSharedReadClient(&reads)
+	ordersReads := 0
+	db.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, tableName string) ([]string, error) {
+		if shard == "-80" && tableName == "orders" {
+			// The migration of orders cuts over on -80 after its first check.
+			if ordersReads++; ordersReads > 1 {
+				return []string{"id", "b", "a"}, nil
+			}
+		}
+		return order, nil
+	}
+	db.fn = func(call sharedReadCall, tables []lib.ShardTable, onPositions lib.OnShardPositions) (map[string]string, error) {
+		out := map[string]string{}
+		for _, table := range tables {
+			out[table.Name] = sharedNew
+		}
+		return out, onPositions(out)
+	}
+	tl := sharedReadLogger("customers", "orders", "refunds")
+	var client lib.ConnectClient = db
+	_ = (&Sync{}).Handle(context.Background(), &lib.PlanetScaleSource{}, &client, tl, state, columnOrderSelection("customers", "orders", "refunds"))
+
+	require.Len(t, db.calls, 2)
+	assert.Equal(t, sharedReadCall{keyspace: "SalesDB", shard: "-80", tables: []string{"customers@" + sharedOld + " [b,id]", "refunds@" + sharedOld + " [b,id]"}}, db.calls[0])
+	assert.Equal(t, sharedOld, lastPosition(t, tl.states, "SalesDB:orders", "-80"), "orders was not moved on -80")
+}
+
+// A sync that cannot share a stream reads no column order for it: the
+// cursors are looked at first.
+func TestSharedStreamReadsNoColumnOrdersWhenNoTablesCanShare(t *testing.T) {
+	order := []string{"id", "a", "b"}
+	copying := func() lib.ShardStates {
+		ss, err := (&lib.PlanetScaleSource{}).GetInitialState("SalesDB", []string{"-80", "80-"})
+		require.NoError(t, err)
+		return ss
+	}
+	binlog := func() lib.ShardStates {
+		return streamWithProgress(t, order, map[string]string{"-80": sharedOld, "80-": sharedOld})
+	}
+	for name, streams := range map[string]func() map[string]lib.ShardStates{
+		"one table": func() map[string]lib.ShardStates {
+			return map[string]lib.ShardStates{"SalesDB:customers": binlog()}
+		},
+		"tables that are still to be copied": func() map[string]lib.ShardStates {
+			return map[string]lib.ShardStates{"SalesDB:customers": copying(), "SalesDB:orders": copying()}
+		},
+		"one table in the binlog phase, one to be copied": func() map[string]lib.ShardStates {
+			return map[string]lib.ShardStates{"SalesDB:customers": binlog(), "SalesDB:orders": copying()}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// orderReads counts the column order reads of a sync with a
+			// client that can (shared) or cannot share streams.
+			orderReads := func(shared bool) int {
+				n := 0
+				var reads []string
+				db := newSharedReadClient(&reads)
+				db.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, tableName string) ([]string, error) {
+					n++
+					return order, nil
+				}
+				var client lib.ConnectClient = db
+				if !shared {
+					client = db.TestConnectClient
+				}
+				var tables []string
+				st := streams()
+				for key := range st {
+					tables = append(tables, strings.TrimPrefix(key, "SalesDB:"))
+				}
+				slices.Sort(tables)
+				state := &lib.SyncState{Keyspaces: map[string]lib.KeyspaceState{"SalesDB": {Streams: st}}}
+				_ = (&Sync{}).Handle(context.Background(), &lib.PlanetScaleSource{}, &client, sharedReadLogger(tables...), state, columnOrderSelection(tables...))
+				assert.Empty(t, db.calls)
+				return n
+			}
+			without := orderReads(false)
+			require.NotZero(t, without)
+			assert.Equal(t, without, orderReads(true))
+		})
+	}
+}
+
 // When the sync is ending (cancelled here; a broken output stream is the
 // same), the shared stream's positions are not sent any more and it is not
 // logged as a stream that stopped: no table is read after it.

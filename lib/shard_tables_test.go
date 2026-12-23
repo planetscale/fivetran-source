@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	psdbconnect "github.com/planetscale/airbyte-source/proto/psdbconnect/v1alpha1"
 	"github.com/stretchr/testify/assert"
@@ -15,6 +16,8 @@ import (
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/sqltypes"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
+	"vitess.io/vitess/go/vt/proto/query"
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtgatepb "vitess.io/vitess/go/vt/proto/vtgate"
 	vtgateservicepb "vitess.io/vitess/go/vt/proto/vtgateservice"
 )
@@ -379,4 +382,109 @@ func mustPosition(t *testing.T, s string) replication.Position {
 	p, err := replication.DecodePosition(s)
 	require.NoError(t, err)
 	return p
+}
+
+// An update that was held for a table that is ahead is sent as an update.
+func TestReadShardTables_AHeldUpdateIsSentAsAnUpdate(t *testing.T) {
+	var updates []string
+	// customers has transaction 12 but not 11.
+	customers := ShardTable{
+		Name: "customers", Columns: []string{"id", "name"}, Position: fmt.Sprintf("MySQL56/%s:1-10:12", stepOverUUID),
+		OnUpdate: func(upd *UpdatedRow) error {
+			updates = append(updates, upd.Before.Rows[0][0].ToString()+">"+upd.After.Rows[0][0].ToString())
+			return nil
+		},
+	}
+	update := func(id int) *binlogdatapb.VEvent {
+		event := stRow("customers", id)
+		event.RowEvent.RowChanges[0].Before = event.RowEvent.RowChanges[0].After
+		return event
+	}
+	r := stRead(t, []ShardTable{customers, stTable("orders", 10)}, sp(12), rcStream(
+		nil,
+		soEvents(stFields("customers"), stFields("orders")),
+		stTxn(11, update(1)),
+		stTxn(12, update(2)),
+	))
+	require.NoError(t, r.err)
+	assert.Equal(t, []string{"1>1"}, updates)
+}
+
+// A table's own name can have a dot in it: its rows are its own, not those
+// of the table named after the last dot.
+func TestReadShardTables_ATableNameWithADotGetsItsOwnRows(t *testing.T) {
+	r := stRead(t, []ShardTable{stTable("a.b", 10), stTable("b", 10)}, sp(12), rcStream(
+		nil,
+		soEvents(stFields("a.b"), stFields("b")),
+		stTxn(11, stRow("a.b", 1), stRow("b", 2)),
+		stTxn(12, stRow("a.b", 3)),
+	))
+	require.NoError(t, r.err)
+	assert.Equal(t, map[string][]string{"a.b": {"1", "3"}, "b": {"2"}}, r.rows)
+}
+
+func TestHandleVStreamRows_OnlyTheKeyspaceIsTakenOffTheTableName(t *testing.T) {
+	fieldsByTable := map[string][]*query.Field{}
+	cacheVStreamFields(fieldsByTable, "ks.a.b", soOldFields)
+	event := stRow("x", 1).RowEvent
+	event.TableName = "ks.a.b"
+	for table, want := range map[string]int{"a.b": 1, "b": 0} {
+		sent := 0
+		n, err := handleVStreamRows("ks", table, event, fieldsByTable, func(*sqltypes.Result, Operation) error {
+			sent++
+			return nil
+		}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, want, n, table)
+		assert.Equal(t, want, sent, table)
+	}
+}
+
+// With UseReplica the shared stream reads from a replica, as Read does.
+func TestReadShardTables_UseReplicaReadsFromAReplica(t *testing.T) {
+	for useReplica, want := range map[bool]topodatapb.TabletType{false: topodatapb.TabletType_PRIMARY, true: topodatapb.TabletType_REPLICA} {
+		var got []topodatapb.TabletType
+		vc := &vstreamConnectionMock{
+			vstreamFn: func(ctx context.Context, in *vtgatepb.VStreamRequest, opts ...grpc.CallOption) (vtgateservicepb.Vitess_VStreamClient, error) {
+				got = append(got, in.TabletType)
+				if in.Vgtid.ShardGtids[0].Gtid == "current" {
+					return &vstreamClientMock{responses: []*vtgatepb.VStreamResponse{soEvents(stVGTID(sp(11)))}}, nil
+				}
+				return rcStream(nil, stTxn(11)), nil
+			},
+		}
+		ped := connectClient{}
+		ped.vstreamClientFn = func(ctx context.Context, ps PlanetScaleSource) (vstreamClient, error) { return vc, nil }
+		_, err := ped.ReadShardTables(context.Background(), &dbLogger{}, PlanetScaleSource{Database: "connect-test", UseReplica: useReplica}, "connect-test", "-",
+			[]ShardTable{stTable("customers", 10), stTable("orders", 10)}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, []topodatapb.TabletType{want, want}, got, "the position check and the stream, UseReplica %v", useReplica)
+	}
+}
+
+// The positions are checkpointed while the stream runs, not only at its end.
+func TestReadShardTables_CheckpointsWhileTheStreamRuns(t *testing.T) {
+	withCheckpointSettings(t, 0, time.Nanosecond)
+	r := stRead(t, []ShardTable{stTable("customers", 10), stTable("orders", 10)}, sp(13), rcStream(
+		nil,
+		soEvents(stFields("customers"), stFields("orders")),
+		stTxn(11, stRow("customers", 1)),
+		stTxn(12, stRow("orders", 2)),
+		stTxn(13, stRow("orders", 3)),
+	))
+	require.NoError(t, r.err)
+	both := func(n int) map[string]string { return map[string]string{"customers": sp(n), "orders": sp(n)} }
+	assert.Equal(t, []map[string]string{both(11), both(12), both(13)}, r.checkpoints)
+}
+
+// OTHER ends a statement that has no transaction: its position counts.
+func TestReadShardTables_AnOtherEventMovesThePositions(t *testing.T) {
+	r := stRead(t, []ShardTable{stTable("customers", 10), stTable("orders", 10)}, sp(12), rcStream(
+		nil,
+		soEvents(stFields("customers"), stFields("orders")),
+		stTxn(11, stRow("customers", 1)),
+		soEvents(soVGTID(12), stEvent(binlogdatapb.VEventType_OTHER)),
+	))
+	require.NoError(t, r.err)
+	assert.Equal(t, map[string]string{"customers": sp(12), "orders": sp(12)}, r.positions)
 }

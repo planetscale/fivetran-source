@@ -213,7 +213,7 @@ func (p connectClient) ReadShardTables(ctx context.Context, logger DatabaseLogge
 					s.pending = nil
 				}
 			case binlogdatapb.VEventType_ROW:
-				s := byName[normalizeVStreamTableName(event.GetRowEvent().GetTableName())]
+				s := byName[vstreamEventTable(keyspace, event.GetRowEvent().GetTableName())]
 				if s == nil {
 					continue
 				}
@@ -221,7 +221,7 @@ func (p connectClient) ReadShardTables(ctx context.Context, logger DatabaseLogge
 					s.pending = append(s.pending, event.RowEvent)
 					continue
 				}
-				if _, err := handleVStreamRows(s.table.Name, event.RowEvent, fieldsByTable, s.table.OnResult, s.table.OnUpdate); err != nil {
+				if _, err := handleVStreamRows(keyspace, s.table.Name, event.RowEvent, fieldsByTable, s.table.OnResult, s.table.OnUpdate); err != nil {
 					return positions(), &eventHandlingError{err: err}
 				}
 			case binlogdatapb.VEventType_VGTID:
@@ -250,7 +250,7 @@ func (p connectClient) ReadShardTables(ctx context.Context, logger DatabaseLogge
 						s.pending = nil
 						if !positionHasTransaction(s.position, streamPosition, next) {
 							for _, rows := range pending {
-								if _, err := handleVStreamRows(s.table.Name, rows, fieldsByTable, s.table.OnResult, s.table.OnUpdate); err != nil {
+								if _, err := handleVStreamRows(keyspace, s.table.Name, rows, fieldsByTable, s.table.OnResult, s.table.OnUpdate); err != nil {
 									return positions(), &eventHandlingError{err: err}
 								}
 							}

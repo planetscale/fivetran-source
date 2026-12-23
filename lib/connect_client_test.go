@@ -1754,7 +1754,7 @@ func TestHandleVStreamRows_PositionalFieldsAreSchemaIncompatibility(t *testing.T
 	fieldsByTable := map[string][]*query.Field{}
 	cacheVStreamFields(fieldsByTable, "customers", fields)
 	called := false
-	_, err := handleVStreamRows("customers", &binlogdatapb.RowEvent{
+	_, err := handleVStreamRows("", "customers", &binlogdatapb.RowEvent{
 		TableName:  "customers",
 		RowChanges: []*binlogdatapb.RowChange{{After: rows[0]}},
 	}, fieldsByTable, func(*sqltypes.Result, Operation) error {

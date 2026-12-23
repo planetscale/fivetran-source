@@ -1120,7 +1120,7 @@ func handleVStreamEvent(tableName string, cursor *psdbconnect.TableCursor, event
 			cacheVStreamFields(fieldsByTable, event.FieldEvent.TableName, event.FieldEvent.Fields)
 		}
 	case binlogdatapb.VEventType_ROW:
-		count, err := handleVStreamRows(tableName, event.RowEvent, fieldsByTable, onResult, onUpdate)
+		count, err := handleVStreamRows(cursor.GetKeyspace(), tableName, event.RowEvent, fieldsByTable, onResult, onUpdate)
 		if err != nil {
 			return cursor, 0, false, err
 		}
@@ -1137,8 +1137,10 @@ func handleVStreamEvent(tableName string, cursor *psdbconnect.TableCursor, event
 	return cursor, 0, false, nil
 }
 
-func handleVStreamRows(tableName string, rowEvent *binlogdatapb.RowEvent, fieldsByTable map[string][]*query.Field, onResult OnResult, onUpdate OnUpdate) (int, error) {
-	if rowEvent == nil || normalizeVStreamTableName(rowEvent.TableName) != tableName {
+// handleVStreamRows sends the rows of rowEvent if they are tableName's (see
+// vstreamEventTable).
+func handleVStreamRows(keyspace, tableName string, rowEvent *binlogdatapb.RowEvent, fieldsByTable map[string][]*query.Field, onResult OnResult, onUpdate OnUpdate) (int, error) {
+	if rowEvent == nil || vstreamEventTable(keyspace, rowEvent.TableName) != tableName {
 		return 0, nil
 	}
 	fields := vstreamFieldsForTable(fieldsByTable, rowEvent.TableName)
@@ -1213,6 +1215,17 @@ func vstreamFieldsForTable(fieldsByTable map[string][]*query.Field, tableName st
 		return fields
 	}
 	return fieldsByTable[normalizeVStreamTableName(tableName)]
+}
+
+// vstreamEventTable returns the table a VStream event names. vtgate sends
+// "keyspace.table"; only that keyspace is taken off, because a table's own
+// name may have a dot in it: with normalizeVStreamTableName the rows of
+// `a.b` would count as rows of `b`.
+func vstreamEventTable(keyspace, eventTableName string) string {
+	if keyspace == "" {
+		return normalizeVStreamTableName(eventTableName)
+	}
+	return strings.TrimPrefix(eventTableName, keyspace+".")
 }
 
 func normalizeVStreamTableName(tableName string) string {

@@ -39,34 +39,32 @@ type sharedTable struct {
 // since the cursor was saved, and the shard has every selected column.
 func readSharedStreams(ctx context.Context, psc *lib.PlanetScaleSource, db *lib.ConnectClient, logger Serializer, state *lib.SyncState, schema *fivetransdk.Selection_WithSchema, noteOutput func(error) error, stopped func() bool) sharedReads {
 	done := sharedReads{}
-	// streamsRead: shared streams already read in this sync. Each can take
-	// a long time, so the column orders checked before them are old.
-	streamsRead := 0
 	reader, ok := (*db).(lib.ShardTablesReader)
 	if !ok {
 		return done
 	}
 	for _, ks := range includedKeyspaces(schema) {
-		byShard := map[string][]sharedTable{}
+		// The cursors first: they cost nothing to look at, and most syncs
+		// that share no stream (one table, tables that are still being
+		// copied) are known from them, without reading a column order.
+		type candidate struct {
+			table       *fivetransdk.TableSelection
+			stateKey    string
+			streamState lib.ShardStates
+			// positions are the shards the table's cursor could share a
+			// stream on.
+			positions map[string]string
+		}
+		var candidates []candidate
+		perShard := map[string]int{}
 		for _, table := range includedTables(ks) {
-			if stopped() {
-				return done
-			}
 			stateKey := ks.SchemaName + ":" + table.TableName
 			streamState, ok := state.Keyspaces[ks.SchemaName].Streams[stateKey]
 			if !ok {
 				continue
 			}
-			order := checkColumnOrder(ctx, db, logger, psc, ks.SchemaName, table.TableName, streamState)
-			if order.shards == nil || order.changed != nil {
-				continue
-			}
-			columns := includedColumns(table)
+			positions := map[string]string{}
 			for shard, sc := range streamState.Shards {
-				so := order.shards[shard]
-				if so == nil || so.live == nil || !hasEveryColumn(so.live, columns) {
-					continue
-				}
 				if sc == nil || sc.ErrorCode != nil || sc.SuspectedBinlogExpiration || sc.SchemaScan != nil || sc.MigrationUnread {
 					continue
 				}
@@ -74,9 +72,40 @@ func readSharedStreams(ctx context.Context, psc *lib.PlanetScaleSource, db *lib.
 				if err != nil || tc.Position == "" || tc.LastKnownPk != nil {
 					continue
 				}
+				positions[shard] = tc.Position
+				perShard[shard]++
+			}
+			if len(positions) > 0 {
+				candidates = append(candidates, candidate{table: table, stateKey: stateKey, streamState: streamState, positions: positions})
+			}
+		}
+
+		byShard := map[string][]sharedTable{}
+		for _, c := range candidates {
+			// Only a table with company on one of its shards.
+			shares := false
+			for shard := range c.positions {
+				shares = shares || perShard[shard] >= 2
+			}
+			if !shares {
+				continue
+			}
+			if stopped() {
+				return done
+			}
+			order := checkColumnOrder(ctx, db, logger, psc, ks.SchemaName, c.table.TableName, c.streamState)
+			if order.shards == nil || order.changed != nil {
+				continue
+			}
+			columns := includedColumns(c.table)
+			for shard, position := range c.positions {
+				so := order.shards[shard]
+				if so == nil || so.live == nil || !hasEveryColumn(so.live, columns) {
+					continue
+				}
 				byShard[shard] = append(byShard[shard], sharedTable{
-					table: table, stateKey: stateKey, columns: columns, position: tc.Position,
-					live: so.live, unsharded: len(streamState.Shards) == 1 && shard == "-",
+					table: c.table, stateKey: c.stateKey, columns: columns, position: position,
+					live: so.live, unsharded: len(c.streamState.Shards) == 1 && shard == "-",
 				})
 			}
 		}
@@ -94,23 +123,22 @@ func readSharedStreams(ctx context.Context, psc *lib.PlanetScaleSource, db *lib.
 			if stopped() {
 				return done
 			}
-			if streamsRead > 0 {
-				// As in the per-table loop: a column added or moved on this
-				// shard while the earlier streams were read would have the
-				// older events decoded against the new order. Such a table
-				// is left to its own read, which checks the order again.
-				tables = slices.DeleteFunc(tables, func(t sharedTable) bool {
-					why := shardColumnOrderMoved(ctx, db, psc, ks.SchemaName, t.table.TableName, shard, t.live, t.unsharded)
-					if why != "" {
-						logger.Info(fmt.Sprintf("table %s shard %s: not read in the shared VStream: %s", t.stateKey, shard, why))
-					}
-					return why != ""
-				})
-				if len(tables) < 2 || stopped() {
-					continue
+			// The column orders were checked for every table before the
+			// first stream, and each stream can take a long time. As in the
+			// per-table loop, a column added or moved on this shard since
+			// would have the older events decoded against the new order, so
+			// the order is read again right before the stream. A table whose
+			// order moved is left to its own read, which checks it again.
+			tables = slices.DeleteFunc(tables, func(t sharedTable) bool {
+				why := shardColumnOrderMoved(ctx, db, psc, ks.SchemaName, t.table.TableName, shard, t.live, t.unsharded)
+				if why != "" {
+					logger.Info(fmt.Sprintf("table %s shard %s: not read in the shared VStream: %s", t.stateKey, shard, why))
 				}
+				return why != ""
+			})
+			if len(tables) < 2 || stopped() {
+				continue
 			}
-			streamsRead++
 			if readSharedStream(ctx, reader, psc, logger, state, ks, shard, tables, noteOutput, stopped) {
 				for _, t := range tables {
 					if done[t.stateKey] == nil {
