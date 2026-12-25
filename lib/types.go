@@ -54,7 +54,7 @@ func (s SerializedCursor) SerializedCursorToTableCursor() (*psdbconnect.TableCur
 func TableCursorToSerializedCursor(cursor *psdbconnect.TableCursor) (*SerializedCursor, error) {
 	d, err := codec.DefaultCodec.Marshal(cursor)
 	if err != nil {
-		return nil, errors.Wrap(err, "unable to marshal table cursor to save staate.")
+		return nil, errors.Wrap(err, "unable to marshal table cursor to save state.")
 	}
 
 	sc := &SerializedCursor{

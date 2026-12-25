@@ -171,7 +171,7 @@ func (c *connectorServer) Update(request *fivetran_sdk_v2.UpdateRequest, server 
 
 	sourceSchema, err := schemaBuilder.(*handlers.FiveTranSchemaBuilder).BuildUpdateResponse()
 	if err != nil {
-		return status.Errorf(codes.InvalidArgument, "unable get source schema for this database : %q", err)
+		return status.Errorf(codes.InvalidArgument, "unable to get source schema for this database : %q", err)
 	}
 
 	logger := handlers.NewSchemaAwareSerializer(server, requestId, psc.TreatTinyIntAsBoolean, sourceSchema.SchemaList, sourceSchema.EnumsAndSets)
