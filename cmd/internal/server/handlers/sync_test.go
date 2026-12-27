@@ -3383,4 +3383,42 @@ func TestUnknownShardColumnOrderSkipsRead(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("sharded/unknown earlier shard does not block later untracked shard Task", func(t *testing.T) {
+		for name, verdict := range map[string]lib.SchemaHistory{
+			"no DDL": noDDL,
+			"tracked DDL": {
+				Verdict:  lib.SchemaHistoryTracked,
+				DDL:      onlineDDLCutOver,
+				DDLCount: 1,
+				Progress: &lib.SchemaScanProgress{Position: "MySQL56/s1:1-20", DDLs: 1},
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				psc := &lib.PlanetScaleSource{}
+				state := historianTestState(t, historianSaved, map[string]string{"-80": "MySQL56/s1:1-10", "80-": "MySQL56/s2:1-10"})
+				var readTables, scanned []string
+				db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+				tcc := db.(*lib.TestConnectClient)
+				tcc.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+					if shard == "-80" {
+						return nil, errors.New("primary unavailable")
+					}
+					return []string{"id", "a", "c", "b"}, nil
+				}
+				tcc.ScanSchemaHistoryFn = scanByShard(map[string]lib.SchemaHistory{
+					"-80": verdict,
+					"80-": {Verdict: lib.SchemaHistoryUntracked, DDL: onlineDDLCutOver, DDLCount: 1},
+				}, nil, &scanned)
+				tl := historianTestLogger(historianSaved)
+				assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after")))
+				assert.Equal(t, []string{"a_add_after/-80@MySQL56/s1:1-10", "a_add_after/80-@MySQL56/s2:1-10"}, scanned)
+				assert.Empty(t, readTables)
+				assert.Equal(t, verdict.Progress, state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].Shards["-80"].SchemaScan)
+				if assert.Len(t, tl.tasks, 1) {
+					assert.Contains(t, tl.tasks[0], "track_schema_versions")
+				}
+			})
+		}
+	})
 }

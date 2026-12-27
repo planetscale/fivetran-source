@@ -679,11 +679,14 @@ func recordShardColumnOrder(state *lib.SyncState, keyspace, table, shard string,
 
 // verifySchemaHistory decides what to do about a column order change: it scans
 // every given shard (the shards whose order changed, sorted) with a saved
-// binlog position (lib.SchemaHistoryScanner, in shard order) and returns a nil error when each shard has a known live column order and either has no schema change on
-// the table since its cursor or has one followed by a schema version, so the
-// historian decodes the older events correctly (tracked has the shards that
-// had one). A shard whose live column order is unknown returns a plain
-// retryable error after the scan (no Task, unless the scan itself raised one).
+// binlog position (lib.SchemaHistoryScanner, in shard order) and returns a nil
+// error when each shard either has no schema change on the table since its
+// cursor or has one followed by a schema version, so the historian decodes the
+// older events correctly (tracked has the shards that had one). When a shard's
+// live column order is unknown, no DDL and tracked verdicts keep their scan
+// progress and continue scanning later shards (the caller then skips the table
+// with a retryable error), while an untracked verdict restores the prior
+// SchemaScan and returns a plain retryable error without raising a Task.
 // A shard whose binary logs at the saved position have expired
 // gets its cursor reset here, like lib.Read does, so the shard is copied again
 // and nothing is decoded from before the change. Otherwise it returns the shard
