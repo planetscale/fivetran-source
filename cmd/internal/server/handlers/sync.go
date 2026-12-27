@@ -745,14 +745,19 @@ func verifySchemaHistory(ctx context.Context, db *lib.ConnectClient, logger Seri
 		case err != nil:
 			return nil, shard, errors.Wrapf(err, "checking the schema history of table %s on shard %s after its column order changed (%s)", orderErr.Table, shard, orderErr.Reason)
 		}
-		if so := order.shards[shard]; history.Verdict == lib.SchemaHistoryUntracked && so != nil && so.live == nil {
-			// The shard was only scanned because its live order could not be
-			// read, and without the order nothing tells a column change from
-			// any other schema change on the table (an added index is
-			// untracked just the same). No Task and no finding on the cursor:
-			// the next sync decides with the order known.
+		if so := order.shards[shard]; so != nil && so.live == nil {
+			// Without the shard's live column order the read would fall back to
+			// vtgate's order and could not detect a cut-over on this shard
+			// during the read (nor tell a column change from another untracked
+			// DDL such as an added index). No Task and no finding on the
+			// cursor: skip the read so the next sync checks it with the order
+			// known.
 			streamState.Shards[shard].SchemaScan = resume
-			return nil, shard, errors.Errorf("the live column order of table %s on shard %s could not be read, and its schema history has a schema change without a schema version; "+
+			if history.Verdict == lib.SchemaHistoryUntracked {
+				return nil, shard, errors.Errorf("the live column order of table %s on shard %s could not be read, and its schema history has a schema change without a schema version; "+
+					"the next sync checks it again", orderErr.Table, shard)
+			}
+			return nil, shard, errors.Errorf("the live column order of table %s on shard %s could not be read; "+
 				"the next sync checks it again", orderErr.Table, shard)
 		}
 		if history.Verdict == lib.SchemaHistoryUntracked {
