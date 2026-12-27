@@ -186,7 +186,12 @@ keyspaces:
 							pendingTask = task
 						}
 					} else if firstErr == nil {
-						firstErr = status.Error(codes.Internal, fmt.Sprintf("failed to download rows for table : %s , error : %s", table.TableName, summary))
+						msg := summary
+						var uoErr *unknownLiveOrderError
+						if errors.As(hErr, &uoErr) {
+							msg = hErr.Error()
+						}
+						firstErr = status.Error(codes.Internal, fmt.Sprintf("failed to download rows for table : %s , error : %s", table.TableName, msg))
 					}
 					if isConnectionWideError(hErr) {
 						logger.Severe(fmt.Sprintf("stopping the sync after table %s: the error affects every table in the connection", stateKey))
@@ -198,10 +203,14 @@ keyspaces:
 			// Skip the table before truncating or reading if any shard's live
 			// column order is still unknown (e.g. initial copy, no saved order,
 			// copy cursor with LastKnownPk only, or expired binlogs reset above).
-			if uErr := unknownShardLiveOrderError(table.TableName, order); uErr != nil {
-				summary := logSkippedTable(logger, stateKey, uErr)
-				if firstErr == nil {
-					firstErr = status.Error(codes.Internal, fmt.Sprintf("failed to download rows for table : %s , error : %s", table.TableName, summary))
+			if shard, uErr := unknownShardLiveOrderError(ctx, db, psc, ks.SchemaName, table.TableName, streamState, order); uErr != nil {
+				logSkippedTable(logger, stateKey, uErr)
+				if task := resyncTaskMessage(uErr, ks.SchemaName, table.TableName, shard); task != "" {
+					if pendingTask == "" {
+						pendingTask = task
+					}
+				} else if firstErr == nil {
+					firstErr = status.Error(codes.Internal, fmt.Sprintf("failed to download rows for table : %s , error : %s", table.TableName, uErr.Error()))
 				}
 				continue
 			}
@@ -764,17 +773,15 @@ func verifySchemaHistory(ctx context.Context, db *lib.ConnectClient, logger Seri
 		case err != nil:
 			return nil, shard, errors.Wrapf(err, "checking the schema history of table %s on shard %s after its column order changed (%s)", orderErr.Table, shard, orderErr.Reason)
 		}
-		if so := order.shards[shard]; so != nil && so.live == nil {
-			// Without the shard's live column order the read would fall back to
-			// vtgate's order and could not detect a cut-over on this shard
-			// during the read (nor tell a column change from another untracked
-			// DDL such as an added index). No Task and no finding on the
-			// cursor: skip the read so the next sync checks it with the order
-			// known.
-			streamState.Shards[shard].SchemaScan = resume
-			return nil, shard, unknownLiveOrderMessage(orderErr.Table, shard, so.err, history.Verdict == lib.SchemaHistoryUntracked)
-		}
 		if history.Verdict == lib.SchemaHistoryUntracked {
+			if so := order.shards[shard]; so != nil && so.live == nil {
+				// Without the shard's live column order we cannot tell a
+				// column change from another untracked DDL (such as an added
+				// index). No Task and no finding on the cursor: the next sync
+				// checks it again.
+				streamState.Shards[shard].SchemaScan = resume
+				return nil, shard, unknownLiveOrderMessage(orderErr.Table, shard, so.err, true)
+			}
 			// Only for a single schema change: the net change of several
 			// (for example a column added in the middle, dropped again, and
 			// one added at the end) can look like an append while the events
@@ -1100,34 +1107,57 @@ func unknownShardOrderError(order columnOrderCheck, orderErr *ColumnOrderChanged
 	return errors.Wrapf(err, "checking the schema history of table %s on shard %s, whose live column order could not be read", orderErr.Table, shard)
 }
 
+type unknownLiveOrderError struct {
+	msg string
+}
+
+func (e *unknownLiveOrderError) Error() string { return e.msg }
+
 func unknownLiveOrderMessage(table, shard string, cause error, untracked bool) error {
 	reason := ""
 	if cause != nil {
 		reason = fmt.Sprintf(" (%v)", cause)
 	}
 	if untracked {
-		return errors.Errorf("the live column order of table %s on shard %s could not be read%s, and its schema history has a schema change without a schema version; "+
-			"the next sync checks it again", table, shard, reason)
+		return &unknownLiveOrderError{msg: fmt.Sprintf("the live column order of table %s on shard %s could not be read%s, and its schema history has a schema change without a schema version; "+
+			"the next sync checks it again", table, shard, reason)}
 	}
-	return errors.Errorf("the live column order of table %s on shard %s could not be read%s; "+
-		"the next sync checks it again", table, shard, reason)
+	return &unknownLiveOrderError{msg: fmt.Sprintf("the live column order of table %s on shard %s could not be read%s; "+
+		"the next sync checks it again", table, shard, reason)}
 }
 
-func unknownShardLiveOrderError(table string, order columnOrderCheck) error {
+func unknownShardLiveOrderError(ctx context.Context, db *lib.ConnectClient, psc *lib.PlanetScaleSource, keyspace, table string, streamState lib.ShardStates, order columnOrderCheck) (string, error) {
 	if len(order.shards) == 0 {
-		return nil
+		return "", nil
 	}
 	shards := make([]string, 0, len(order.shards))
 	for shard := range order.shards {
 		shards = append(shards, shard)
 	}
 	slices.Sort(shards)
+	posReader, _ := (*db).(lib.PrimaryPositionReader)
+	var firstShard string
+	var firstErr error
 	for _, shard := range shards {
-		if so := order.shards[shard]; so != nil && so.live == nil {
-			return unknownLiveOrderMessage(table, shard, so.err, false)
+		so := order.shards[shard]
+		if so == nil || so.live != nil {
+			continue
+		}
+		if posReader != nil {
+			if sc := streamState.Shards[shard]; sc != nil {
+				if tc, err := sc.SerializedCursorToTableCursor(); err == nil && tc.Position == "" {
+					if _, err := posReader.PrimaryPosition(ctx, *psc, keyspace, shard, table); err != nil && lib.IsShardNotFoundInVGTIDError(err) {
+						return shard, err
+					}
+				}
+			}
+		}
+		if firstErr == nil {
+			firstShard = shard
+			firstErr = unknownLiveOrderMessage(table, shard, so.err, false)
 		}
 	}
-	return nil
+	return firstShard, firstErr
 }
 
 // schemaScanIncompleteError: the schema history scan of a shard ran out of
