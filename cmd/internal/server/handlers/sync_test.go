@@ -3454,4 +3454,33 @@ func TestUnknownShardColumnOrderSkipsRead(t *testing.T) {
 			assert.Contains(t, tl.tasks[0], `shard "80-" no longer exists`)
 		}
 	})
+
+	t.Run("sharded/untracked append on another shard omits syncing as usual", func(t *testing.T) {
+		psc := &lib.PlanetScaleSource{}
+		state := historianTestState(t, historianSaved, map[string]string{"-80": "MySQL56/s1:1-10", "80-": "MySQL56/s2:1-10"})
+		var readTables, scanned []string
+		db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+		tcc := db.(*lib.TestConnectClient)
+		tcc.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+			if shard == "80-" {
+				return nil, errors.New("context deadline exceeded")
+			}
+			return append(append([]string{}, historianSaved...), "zz_new"), nil
+		}
+		tcc.ScanSchemaHistoryFn = scanByShard(map[string]lib.SchemaHistory{
+			"-80": {Verdict: lib.SchemaHistoryUntracked, DDL: "ALTER TABLE a_add_after ADD COLUMN zz_new int", DDLCount: 1, Complete: true},
+			"80-": noDDL,
+		}, nil, &scanned)
+		tl := historianTestLogger(historianSaved)
+		err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after"))
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "context deadline exceeded")
+			assert.Contains(t, err.Error(), "the next sync checks it again")
+		}
+		infos := strings.Join(tl.infos, "\n")
+		assert.Contains(t, infos, "added at the end without the schema tracker")
+		assert.NotContains(t, infos, "syncing as usual")
+		assert.Empty(t, tl.tasks)
+		assert.Empty(t, readTables)
+	})
 }

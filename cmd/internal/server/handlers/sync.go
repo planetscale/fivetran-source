@@ -793,9 +793,13 @@ func verifySchemaHistory(ctx context.Context, db *lib.ConnectClient, logger Seri
 			// between them have another layout. The scan counts every DDL on
 			// the table only when it read up to the current position.
 			if appended, ok := untrackedAppendNotSelected(streamState.SavedColumnOrder(shard), order.shards[shard], selected); ok && history.Complete && history.DDLCount == 1 {
+				suffix := ", syncing as usual"
+				if order.hasUnknownLiveOrder() {
+					suffix = ""
+				}
 				logger.Info(fmt.Sprintf("table %s:%s shard %s: column(s) %s added at the end without the schema tracker, none of them selected; "+
-					"the older binlog events keep their column names (vttablet cuts the current schema down to each event's columns), syncing as usual",
-					orderErr.Keyspace, orderErr.Table, shard, strings.Join(appended, ",")))
+					"the older binlog events keep their column names (vttablet cuts the current schema down to each event's columns)%s",
+					orderErr.Keyspace, orderErr.Table, shard, strings.Join(appended, ","), suffix))
 				// Accepted: the finding must not block the shard once its
 				// saved order catches up (see errUntrackedScanFinding).
 				streamState.Shards[shard].SchemaScan = nil
