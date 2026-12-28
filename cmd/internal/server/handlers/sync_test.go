@@ -3128,6 +3128,7 @@ func TestUnknownShardColumnOrderSkipsRead(t *testing.T) {
 			if assert.Error(t, err) {
 				assert.Contains(t, err.Error(), "the next sync checks it again")
 			}
+			assert.NotContains(t, strings.Join(tl.infos, "\n"), "syncing as usual")
 			assert.Empty(t, tl.tasks)
 			assert.Equal(t, []string{"a_add_after/80-@MySQL56/s2:1-10"}, scanned)
 			assert.Equal(t, []string{"b_bystander/-"}, readTables)
@@ -3165,8 +3166,10 @@ func TestUnknownShardColumnOrderSkipsRead(t *testing.T) {
 		tl := historianTestLogger(historianSaved)
 		err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander"))
 		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "context deadline exceeded")
 			assert.Contains(t, err.Error(), "the next sync checks it again")
 		}
+		assert.NotContains(t, strings.Join(tl.infos, "\n"), "syncing as usual")
 		assert.Empty(t, tl.tasks)
 		assert.Equal(t, []string{"a_add_after/-@MySQL56/old:1-10"}, scanned)
 		assert.Equal(t, []string{"b_bystander/-"}, readTables)
@@ -3419,6 +3422,36 @@ func TestUnknownShardColumnOrderSkipsRead(t *testing.T) {
 					assert.Contains(t, tl.tasks[0], "track_schema_versions")
 				}
 			})
+		}
+	})
+
+	t.Run("sharded/unknown earlier shard does not block later removed shard without position", func(t *testing.T) {
+		psc := &lib.PlanetScaleSource{}
+		state := historianTestState(t, historianSaved, map[string]string{"-80": "", "80-": ""})
+		var readTables []string
+		db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+		tcc := db.(*lib.TestConnectClient)
+		tcc.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+			if shard == "-80" {
+				return nil, errors.New("primary unavailable")
+			}
+			return nil, errors.New("shard not found")
+		}
+		gone := errors.New("rpc error: code = InvalidArgument desc = shard provided in VGTID, 80-, not found in the SalesDB keyspace")
+		var bdb lib.ConnectClient = boundedTestClient{
+			TestConnectClient: tcc,
+			primary: func(shard string) (string, error) {
+				if shard == "80-" {
+					return "", gone
+				}
+				return "MySQL56/s1:1-10", nil
+			},
+		}
+		tl := historianTestLogger(historianSaved)
+		assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &bdb, tl, state, columnOrderSelection("a_add_after")))
+		assert.Empty(t, readTables)
+		if assert.Len(t, tl.tasks, 1) {
+			assert.Contains(t, tl.tasks[0], `shard "80-" no longer exists`)
 		}
 	})
 }

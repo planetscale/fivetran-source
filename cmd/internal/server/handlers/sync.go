@@ -144,12 +144,14 @@ keyspaces:
 					return err
 				}
 				if hErr == nil {
-					why := "the saved cursors are already past the schema change"
-					if len(tracked) > 0 {
-						why = "the schema tracker recorded the schema change, so the older binlog events are decoded with the schema they were written with"
+					if !order.hasUnknownLiveOrder() {
+						why := "the saved cursors are already past the schema change"
+						if len(tracked) > 0 {
+							why = "the schema tracker recorded the schema change, so the older binlog events are decoded with the schema they were written with"
+						}
+						logger.Info(fmt.Sprintf("table %s: column order changed on shard(s) %s (%s); %s, syncing as usual",
+							stateKey, strings.Join(order.changedShards, ","), orderErr.Reason, why))
 					}
-					logger.Info(fmt.Sprintf("table %s: column order changed on shard(s) %s (%s); %s, syncing as usual",
-						stateKey, strings.Join(order.changedShards, ","), orderErr.Reason, why))
 				} else {
 					var incomplete *schemaScanIncompleteError
 					if errors.As(hErr, &incomplete) {
@@ -1127,6 +1129,15 @@ func unknownLiveOrderMessage(table, shard string, cause error, untracked bool) e
 	}
 	return &unknownLiveOrderError{msg: fmt.Sprintf("the live column order of table %s on shard %s could not be read%s; "+
 		"the next sync checks it again", table, shard, reason)}
+}
+
+func (c columnOrderCheck) hasUnknownLiveOrder() bool {
+	for _, so := range c.shards {
+		if so != nil && so.live == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func unknownShardLiveOrderError(ctx context.Context, db *lib.ConnectClient, psc *lib.PlanetScaleSource, keyspace, table string, streamState lib.ShardStates, order columnOrderCheck) (string, error) {
