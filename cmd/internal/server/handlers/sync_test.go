@@ -1816,9 +1816,10 @@ func TestColumnOrderReadAgainWhenTheSyncGetsToTheTable(t *testing.T) {
 	}
 }
 
-// If the fresh read fails, the order from the start of the sync is used (it
-// is older, so never ahead of the cursors).
-func TestColumnOrderFallsBackToSourceSchemaWhenFreshReadFails(t *testing.T) {
+// If the fresh read fails, the live order is unknown: the schema history is
+// checked, and the read is skipped with a plain error (no Task) so the next
+// sync reads the table with the order known.
+func TestColumnOrderSkipsReadWhenFreshReadFails(t *testing.T) {
 	psc := &lib.PlanetScaleSource{}
 	state := historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
 	tl := historianTestLogger(historianSaved)
@@ -1832,11 +1833,16 @@ func TestColumnOrderFallsBackToSourceSchemaWhenFreshReadFails(t *testing.T) {
 		scanned = append(scanned, table)
 		return lib.SchemaHistory{Verdict: lib.SchemaHistoryNoDDL, Complete: true}, nil
 	}
-	assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
+	err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander"))
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "the next sync checks it again")
+	}
+	assert.Empty(t, tl.tasks)
 	// The order from the start of the sync may predate a schema change: the
-	// live order is unknown, so the schema history is checked, not skipped.
+	// live order is unknown, so the schema history is checked and the read is
+	// skipped.
 	assert.Equal(t, []string{"a_add_after", "b_bystander"}, scanned)
-	assert.Equal(t, []string{"a_add_after/-", "b_bystander/-"}, readTables)
+	assert.Empty(t, readTables)
 	// An unknown live order is never saved.
 	assert.Equal(t, historianSaved, state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].SavedColumnOrder("-"))
 	assert.Contains(t, strings.Join(tl.infos, "\n"), "could not read the live column order")
@@ -1989,10 +1995,16 @@ func TestUnknownShardColumnOrderIsCheckedNotPassed(t *testing.T) {
 			var readTables, scanned []string
 			db := shardedHistorianClient(&readTables, &scanned, map[string]lib.SchemaHistory{"80-": noDDL}, historianSaved, perShard)
 			tl := historianTestLogger(historianSaved)
-			assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander")))
+			err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander"))
 			assert.Empty(t, tl.tasks)
 			assert.Equal(t, []string{"a_add_after/80-@MySQL56/s2:1-10"}, scanned)
-			assert.Len(t, readTables, 3)
+			if tc.wantTask {
+				assert.NoError(t, err)
+				assert.Len(t, readTables, 3)
+			} else {
+				assert.Error(t, err)
+				assert.Equal(t, []string{"b_bystander/-"}, readTables)
+			}
 			perShardSaved := savedShardOrders(state)
 			assert.Equal(t, tc.wantSaved, perShardSaved["80-"], "an unknown live order is never saved")
 
@@ -2001,7 +2013,7 @@ func TestUnknownShardColumnOrderIsCheckedNotPassed(t *testing.T) {
 			readTables = nil
 			db.(*lib.TestConnectClient).ScanSchemaHistoryFn = nil
 			tl = historianTestLogger(historianSaved)
-			err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander"))
+			err = (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander"))
 			assert.Equal(t, []string{"b_bystander/-"}, readTables)
 			if tc.wantTask {
 				assert.NoError(t, err)
@@ -2651,16 +2663,15 @@ func TestTrackedStepOverPerShard(t *testing.T) {
 	})
 	t.Run("unknown shard order", func(t *testing.T) {
 		tracked := lib.SchemaHistory{Verdict: lib.SchemaHistoryTracked, DDL: onlineDDLCutOver, DDLCount: 1, Progress: &lib.SchemaScanProgress{Position: "MySQL56/s1:1-30", DDLs: 1}}
-		got, tasks := runStepOver(t, stepOverCase{
+		got, tasks, err := runStepOverErr(t, stepOverCase{
 			verdicts:  map[string]lib.SchemaHistory{"-80": tracked, "80-": tracked},
 			positions: positions, live: stepOverLive, details: details,
 			// -80's live order can't be read.
 			perShard: map[string][]string{"a_add_after/80-": historianSaved, "b_bystander/-": {"id", "b"}},
 		})
+		assert.Error(t, err)
 		assert.Empty(t, tasks)
-		v, read := got["-80"]
-		assert.True(t, read)
-		assert.Nil(t, v)
+		assert.Empty(t, got)
 	})
 }
 
@@ -3084,4 +3095,392 @@ func TestSchemaScanTabletNotFoundAfterProgressIsNotSuspectedExpiration(t *testin
 			assert.Equal(t, tc.suspected, marked)
 		})
 	}
+}
+
+func TestUnknownShardColumnOrderSkipsRead(t *testing.T) {
+	for name, verdict := range map[string]lib.SchemaHistory{
+		"no DDL": noDDL,
+		"tracked DDL": {
+			Verdict:  lib.SchemaHistoryTracked,
+			DDL:      onlineDDLCutOver,
+			DDLCount: 1,
+			Progress: &lib.SchemaScanProgress{Position: "MySQL56/s2:1-20", DDLs: 1},
+		},
+	} {
+		t.Run("sharded/"+name, func(t *testing.T) {
+			psc := &lib.PlanetScaleSource{}
+			positions := map[string]string{"-80": "MySQL56/s1:1-10", "80-": "MySQL56/s2:1-10"}
+			state := historianTestState(t, historianSaved, positions)
+			orderFails := true
+			var readTables, scanned []string
+			db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+			tcc := db.(*lib.TestConnectClient)
+			tcc.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+				if shard == "80-" && orderFails {
+					return nil, errors.New("context deadline exceeded")
+				}
+				return historianSaved, nil
+			}
+			tcc.ScanSchemaHistoryFn = scanByShard(map[string]lib.SchemaHistory{"80-": verdict}, nil, &scanned)
+
+			tl := historianTestLogger(historianSaved)
+			err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander"))
+			if assert.Error(t, err) {
+				assert.Contains(t, err.Error(), "the next sync checks it again")
+			}
+			assert.NotContains(t, strings.Join(tl.infos, "\n"), "syncing as usual")
+			assert.Empty(t, tl.tasks)
+			assert.Equal(t, []string{"a_add_after/80-@MySQL56/s2:1-10"}, scanned)
+			assert.Equal(t, []string{"b_bystander/-"}, readTables)
+			assert.Equal(t, verdict.Progress, state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].Shards["80-"].SchemaScan)
+
+			// Next sync reads the shard's live order and syncs the table.
+			orderFails, readTables, scanned = false, nil, nil
+			tl = historianTestLogger(historianSaved)
+			assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after")))
+			assert.Empty(t, tl.tasks)
+			assert.Empty(t, scanned)
+			slices.Sort(readTables)
+			assert.Equal(t, []string{"a_add_after/-80", "a_add_after/80-"}, readTables)
+		})
+	}
+
+	t.Run("unsharded/no DDL", func(t *testing.T) {
+		psc := &lib.PlanetScaleSource{}
+		state := historianTestState(t, historianSaved, map[string]string{"-": "MySQL56/old:1-10"})
+		orderFails := true
+		var readTables, scanned []string
+		db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+		tcc := db.(*lib.TestConnectClient)
+		tcc.ColumnOrderFn = func(ctx context.Context, keyspace, table string) ([]string, error) {
+			if table == "b_bystander" {
+				return []string{"id", "b"}, nil
+			}
+			if table == "a_add_after" && orderFails {
+				return nil, errors.New("context deadline exceeded")
+			}
+			return historianSaved, nil
+		}
+		tcc.ScanSchemaHistoryFn = scanByShard(map[string]lib.SchemaHistory{"-": noDDL}, nil, &scanned)
+
+		tl := historianTestLogger(historianSaved)
+		err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander"))
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "context deadline exceeded")
+			assert.Contains(t, err.Error(), "the next sync checks it again")
+		}
+		assert.NotContains(t, strings.Join(tl.infos, "\n"), "syncing as usual")
+		assert.Empty(t, tl.tasks)
+		assert.Equal(t, []string{"a_add_after/-@MySQL56/old:1-10"}, scanned)
+		assert.Equal(t, []string{"b_bystander/-"}, readTables)
+
+		orderFails, readTables, scanned = false, nil, nil
+		tl = historianTestLogger(historianSaved)
+		assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after")))
+		assert.Empty(t, tl.tasks)
+		assert.Empty(t, scanned)
+		assert.Equal(t, []string{"a_add_after/-"}, readTables)
+	})
+
+	t.Run("sharded/initial copy", func(t *testing.T) {
+		psc := &lib.PlanetScaleSource{}
+		state := historianTestState(t, nil, map[string]string{"-80": "", "80-": ""})
+		orderFails := true
+		var readTables []string
+		db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+		db.(*lib.TestConnectClient).ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+			if shard == "80-" && orderFails {
+				return nil, errors.New("primary unavailable")
+			}
+			return historianSaved, nil
+		}
+		tl := historianTestLogger(historianSaved)
+		err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander"))
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "primary unavailable")
+			assert.Contains(t, err.Error(), "the next sync checks it again")
+		}
+		assert.Empty(t, tl.tasks)
+		assert.False(t, tl.truncateCalled)
+		assert.Equal(t, []string{"b_bystander/-"}, readTables)
+	})
+
+	t.Run("sharded/no saved column order", func(t *testing.T) {
+		psc := &lib.PlanetScaleSource{}
+		state := historianTestState(t, nil, map[string]string{"-80": "MySQL56/s1:1-10", "80-": "MySQL56/s2:1-10"})
+		var readTables, scanned []string
+		db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+		tcc := db.(*lib.TestConnectClient)
+		tcc.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+			if shard == "80-" {
+				return nil, errors.New("primary unavailable")
+			}
+			return historianSaved, nil
+		}
+		tcc.ScanSchemaHistoryFn = scanByShard(map[string]lib.SchemaHistory{"80-": noDDL}, nil, &scanned)
+		tl := historianTestLogger(historianSaved)
+		err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander"))
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "primary unavailable")
+			assert.Contains(t, err.Error(), "the next sync checks it again")
+		}
+		assert.Empty(t, tl.tasks)
+		assert.Equal(t, []string{"a_add_after/80-@MySQL56/s2:1-10"}, scanned)
+		assert.Equal(t, []string{"b_bystander/-"}, readTables)
+	})
+
+	t.Run("sharded/no saved column order removed shard raises Task", func(t *testing.T) {
+		psc := &lib.PlanetScaleSource{}
+		state := historianTestState(t, nil, map[string]string{"-80": "MySQL56/s1:1-10", "80-": "MySQL56/s2:1-10"})
+		var readTables, scanned []string
+		db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+		tcc := db.(*lib.TestConnectClient)
+		tcc.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+			if shard == "80-" {
+				return nil, errors.New("shard not found")
+			}
+			return historianSaved, nil
+		}
+		gone := errors.New("rpc error: code = InvalidArgument desc = shard provided in VGTID, 80-, not found in the SalesDB keyspace")
+		tcc.ScanSchemaHistoryFn = scanByShard(nil, map[string]error{"80-": gone}, &scanned)
+		tl := historianTestLogger(historianSaved)
+		assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after")))
+		assert.Equal(t, []string{"a_add_after/80-@MySQL56/s2:1-10"}, scanned)
+		assert.Empty(t, readTables)
+		if assert.Len(t, tl.tasks, 1) {
+			assert.Contains(t, tl.tasks[0], `shard "80-" no longer exists`)
+		}
+	})
+
+	t.Run("sharded/expired binlogs", func(t *testing.T) {
+		psc := &lib.PlanetScaleSource{}
+		state := historianTestState(t, historianSaved, map[string]string{"-80": "MySQL56/s1:1-10", "80-": "MySQL56/s2:1-10"})
+		var readTables, scanned []string
+		db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+		tcc := db.(*lib.TestConnectClient)
+		tcc.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+			if shard == "80-" {
+				return nil, errors.New("primary unavailable")
+			}
+			return historianSaved, nil
+		}
+		purged := errors.New("rpc error: code = Unknown desc = Cannot replicate because the source purged required binary logs.")
+		tcc.ScanSchemaHistoryFn = scanByShard(nil, map[string]error{"80-": purged}, &scanned)
+		tl := historianTestLogger(historianSaved)
+		err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander"))
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "primary unavailable")
+			assert.Contains(t, err.Error(), "the next sync checks it again")
+		}
+		assert.Empty(t, tl.tasks)
+		assert.Equal(t, []string{"a_add_after/80-@MySQL56/s2:1-10"}, scanned)
+		assert.Equal(t, []string{"b_bystander/-"}, readTables)
+	})
+
+	t.Run("sharded/copy cursor with LastKnownPk only", func(t *testing.T) {
+		psc := &lib.PlanetScaleSource{}
+		state := historianTestState(t, historianSaved, map[string]string{"-80": "MySQL56/s1:1-10", "80-": ""})
+		sc, err := lib.TableCursorToSerializedCursor(&psdbconnect.TableCursor{
+			Keyspace:    "SalesDB",
+			Shard:       "80-",
+			LastKnownPk: testLastKnownPK("42"),
+		})
+		assert.NoError(t, err)
+		state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].Shards["80-"] = sc
+		var readTables, scanned []string
+		db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+		tcc := db.(*lib.TestConnectClient)
+		tcc.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+			if shard == "80-" {
+				return nil, errors.New("primary unavailable")
+			}
+			return historianSaved, nil
+		}
+		tcc.ScanSchemaHistoryFn = scanByShard(map[string]lib.SchemaHistory{"80-": noDDL}, nil, &scanned)
+		tl := historianTestLogger(historianSaved)
+		err = (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after", "b_bystander"))
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "primary unavailable")
+			assert.Contains(t, err.Error(), "the next sync checks it again")
+		}
+		assert.Empty(t, tl.tasks)
+		assert.Empty(t, scanned)
+		assert.Equal(t, []string{"b_bystander/-"}, readTables)
+	})
+
+	t.Run("sharded/removed shard with no binlog position raises Task", func(t *testing.T) {
+		for _, withPK := range []bool{false, true} {
+			name := "empty cursor"
+			if withPK {
+				name = "LastKnownPk only"
+			}
+			t.Run(name, func(t *testing.T) {
+				psc := &lib.PlanetScaleSource{}
+				state := historianTestState(t, historianSaved, map[string]string{"-80": "MySQL56/s1:1-10", "80-": ""})
+				if withPK {
+					sc, err := lib.TableCursorToSerializedCursor(&psdbconnect.TableCursor{
+						Keyspace:    "SalesDB",
+						Shard:       "80-",
+						LastKnownPk: testLastKnownPK("42"),
+					})
+					assert.NoError(t, err)
+					state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].Shards["80-"] = sc
+				}
+				var readTables []string
+				db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+				tcc := db.(*lib.TestConnectClient)
+				tcc.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+					if shard == "80-" {
+						return nil, errors.New("shard not found")
+					}
+					return historianSaved, nil
+				}
+				gone := errors.New("rpc error: code = InvalidArgument desc = shard provided in VGTID, 80-, not found in the SalesDB keyspace")
+				var bdb lib.ConnectClient = boundedTestClient{
+					TestConnectClient: tcc,
+					primary: func(shard string) (string, error) {
+						if shard == "80-" {
+							return "", gone
+						}
+						return "MySQL56/s1:1-10", nil
+					},
+				}
+				tl := historianTestLogger(historianSaved)
+				assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &bdb, tl, state, columnOrderSelection("a_add_after")))
+				assert.Empty(t, readTables)
+				if assert.Len(t, tl.tasks, 1) {
+					assert.Contains(t, tl.tasks[0], `shard "80-" no longer exists`)
+				}
+			})
+		}
+	})
+
+	t.Run("sharded/vttablet error keeps table and shard in sync error", func(t *testing.T) {
+		vttabletErr := errors.New("target: SalesDB.80-.primary: vttablet: rpc error: code = DeadlineExceeded desc = context deadline exceeded")
+		for name, verdict := range map[string]lib.SchemaHistory{
+			"from handle":           noDDL,
+			"from verify untracked": {Verdict: lib.SchemaHistoryUntracked, DDL: onlineDDLCutOver, DDLCount: 1},
+		} {
+			t.Run(name, func(t *testing.T) {
+				psc := &lib.PlanetScaleSource{}
+				state := historianTestState(t, historianSaved, map[string]string{"-80": "MySQL56/s1:1-10", "80-": "MySQL56/s2:1-10"})
+				var readTables, scanned []string
+				db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+				tcc := db.(*lib.TestConnectClient)
+				tcc.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+					if shard == "80-" {
+						return nil, vttabletErr
+					}
+					return historianSaved, nil
+				}
+				tcc.ScanSchemaHistoryFn = scanByShard(map[string]lib.SchemaHistory{"80-": verdict}, nil, &scanned)
+				tl := historianTestLogger(historianSaved)
+				err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after"))
+				if assert.Error(t, err) {
+					assert.Contains(t, err.Error(), "the live column order of table a_add_after on shard 80- could not be read")
+					assert.Contains(t, err.Error(), "context deadline exceeded")
+					assert.Contains(t, err.Error(), "the next sync checks it again")
+				}
+				assert.Empty(t, tl.tasks)
+				assert.Empty(t, readTables)
+			})
+		}
+	})
+
+	t.Run("sharded/unknown earlier shard does not block later untracked shard Task", func(t *testing.T) {
+		for name, verdict := range map[string]lib.SchemaHistory{
+			"no DDL": noDDL,
+			"tracked DDL": {
+				Verdict:  lib.SchemaHistoryTracked,
+				DDL:      onlineDDLCutOver,
+				DDLCount: 1,
+				Progress: &lib.SchemaScanProgress{Position: "MySQL56/s1:1-20", DDLs: 1},
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				psc := &lib.PlanetScaleSource{}
+				state := historianTestState(t, historianSaved, map[string]string{"-80": "MySQL56/s1:1-10", "80-": "MySQL56/s2:1-10"})
+				var readTables, scanned []string
+				db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+				tcc := db.(*lib.TestConnectClient)
+				tcc.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+					if shard == "-80" {
+						return nil, errors.New("primary unavailable")
+					}
+					return []string{"id", "a", "c", "b"}, nil
+				}
+				tcc.ScanSchemaHistoryFn = scanByShard(map[string]lib.SchemaHistory{
+					"-80": verdict,
+					"80-": {Verdict: lib.SchemaHistoryUntracked, DDL: onlineDDLCutOver, DDLCount: 1},
+				}, nil, &scanned)
+				tl := historianTestLogger(historianSaved)
+				assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after")))
+				assert.Equal(t, []string{"a_add_after/-80@MySQL56/s1:1-10", "a_add_after/80-@MySQL56/s2:1-10"}, scanned)
+				assert.Empty(t, readTables)
+				assert.Equal(t, verdict.Progress, state.Keyspaces["SalesDB"].Streams["SalesDB:a_add_after"].Shards["-80"].SchemaScan)
+				if assert.Len(t, tl.tasks, 1) {
+					assert.Contains(t, tl.tasks[0], "track_schema_versions")
+				}
+			})
+		}
+	})
+
+	t.Run("sharded/unknown earlier shard does not block later removed shard without position", func(t *testing.T) {
+		psc := &lib.PlanetScaleSource{}
+		state := historianTestState(t, historianSaved, map[string]string{"-80": "", "80-": ""})
+		var readTables []string
+		db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+		tcc := db.(*lib.TestConnectClient)
+		tcc.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+			if shard == "-80" {
+				return nil, errors.New("primary unavailable")
+			}
+			return nil, errors.New("shard not found")
+		}
+		gone := errors.New("rpc error: code = InvalidArgument desc = shard provided in VGTID, 80-, not found in the SalesDB keyspace")
+		var bdb lib.ConnectClient = boundedTestClient{
+			TestConnectClient: tcc,
+			primary: func(shard string) (string, error) {
+				if shard == "80-" {
+					return "", gone
+				}
+				return "MySQL56/s1:1-10", nil
+			},
+		}
+		tl := historianTestLogger(historianSaved)
+		assert.NoError(t, (&Sync{}).Handle(context.Background(), psc, &bdb, tl, state, columnOrderSelection("a_add_after")))
+		assert.Empty(t, readTables)
+		if assert.Len(t, tl.tasks, 1) {
+			assert.Contains(t, tl.tasks[0], `shard "80-" no longer exists`)
+		}
+	})
+
+	t.Run("sharded/untracked append on another shard omits syncing as usual", func(t *testing.T) {
+		psc := &lib.PlanetScaleSource{}
+		state := historianTestState(t, historianSaved, map[string]string{"-80": "MySQL56/s1:1-10", "80-": "MySQL56/s2:1-10"})
+		var readTables, scanned []string
+		db := lib.NewTestConnectClient(recordingReadFn(&readTables))
+		tcc := db.(*lib.TestConnectClient)
+		tcc.ShardColumnOrderFn = func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+			if shard == "80-" {
+				return nil, errors.New("context deadline exceeded")
+			}
+			return append(append([]string{}, historianSaved...), "zz_new"), nil
+		}
+		tcc.ScanSchemaHistoryFn = scanByShard(map[string]lib.SchemaHistory{
+			"-80": {Verdict: lib.SchemaHistoryUntracked, DDL: "ALTER TABLE a_add_after ADD COLUMN zz_new int", DDLCount: 1, Complete: true},
+			"80-": noDDL,
+		}, nil, &scanned)
+		tl := historianTestLogger(historianSaved)
+		err := (&Sync{}).Handle(context.Background(), psc, &db, tl, state, columnOrderSelection("a_add_after"))
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "context deadline exceeded")
+			assert.Contains(t, err.Error(), "the next sync checks it again")
+		}
+		infos := strings.Join(tl.infos, "\n")
+		assert.Contains(t, infos, "added at the end without the schema tracker")
+		assert.NotContains(t, infos, "syncing as usual")
+		assert.Empty(t, tl.tasks)
+		assert.Empty(t, readTables)
+	})
 }

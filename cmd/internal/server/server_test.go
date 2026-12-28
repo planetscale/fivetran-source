@@ -287,6 +287,9 @@ func geometryTypeTest(t *testing.T, geometry []byte, geojson string) {
 			ListShardsFn: func(ctx context.Context, ps lib.PlanetScaleSource) ([]string, error) {
 				return []string{"-", "-40"}, nil
 			},
+			ShardColumnOrderFn: func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+				return []string{"id"}, nil
+			},
 			CanConnectFn: func(ctx context.Context, ps lib.PlanetScaleSource) error {
 				return nil
 			},
@@ -384,6 +387,9 @@ func TestUpdateReturnsInserts(t *testing.T) {
 		return &lib.TestConnectClient{
 			ListShardsFn: func(ctx context.Context, ps lib.PlanetScaleSource) ([]string, error) {
 				return []string{"-", "-40"}, nil
+			},
+			ShardColumnOrderFn: func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+				return []string{"id"}, nil
 			},
 			CanConnectFn: func(ctx context.Context, ps lib.PlanetScaleSource) error {
 				return nil
@@ -504,6 +510,9 @@ func TestUpdateReturnsErrors(t *testing.T) {
 			ListShardsFn: func(ctx context.Context, ps lib.PlanetScaleSource) ([]string, error) {
 				return []string{"-", "-40"}, nil
 			},
+			ShardColumnOrderFn: func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+				return []string{"id"}, nil
+			},
 			CanConnectFn: func(ctx context.Context, ps lib.PlanetScaleSource) error {
 				return nil
 			},
@@ -588,6 +597,9 @@ func TestUpdateReturnsDeletes(t *testing.T) {
 		return &lib.TestConnectClient{
 			ListShardsFn: func(ctx context.Context, ps lib.PlanetScaleSource) ([]string, error) {
 				return []string{"-", "-40"}, nil
+			},
+			ShardColumnOrderFn: func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+				return []string{"id"}, nil
 			},
 			CanConnectFn: func(ctx context.Context, ps lib.PlanetScaleSource) error {
 				return nil
@@ -706,6 +718,9 @@ func TestUpdateReturnsUpdates(t *testing.T) {
 		return &lib.TestConnectClient{
 			ListShardsFn: func(ctx context.Context, ps lib.PlanetScaleSource) ([]string, error) {
 				return []string{"-", "-40"}, nil
+			},
+			ShardColumnOrderFn: func(ctx context.Context, ps lib.PlanetScaleSource, keyspace, shard, table string) ([]string, error) {
+				return []string{"id"}, nil
 			},
 			CanConnectFn: func(ctx context.Context, ps lib.PlanetScaleSource) error {
 				return nil
